@@ -118,6 +118,77 @@ export interface SolanaTokenPoolsResult {
   evidence: SolanaTokenPoolsEvidence;
 }
 
+export interface TopHolderEntry {
+  rank: number | null;
+  address: string | null;
+  label: string | null;
+  amount: number | null;
+  percentage: number | null;
+  valueUsd: number | null;
+}
+
+export interface SolanaTopHoldersEvidence {
+  top1HolderPct: EvidenceField<number>;
+  top10HoldersPct: EvidenceField<number>;
+}
+
+export interface SolanaTopHoldersResult {
+  tokenAddress: string;
+  fetchedAt: string;
+  endpoint: string;
+  holders: TopHolderEntry[];
+  evidence: SolanaTopHoldersEvidence;
+}
+
+export type OhlcvTimeframe = "minute" | "hour" | "day";
+
+export interface OhlcvCandle {
+  timestamp: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface SolanaPoolOhlcvEvidence {
+  candleCount: EvidenceField<number>;
+  periodPriceChangePct: EvidenceField<number>;
+}
+
+export interface SolanaPoolOhlcvResult {
+  poolAddress: string;
+  timeframe: OhlcvTimeframe;
+  aggregate: number;
+  limit: number;
+  fetchedAt: string;
+  endpoint: string;
+  candles: OhlcvCandle[];
+  evidence: SolanaPoolOhlcvEvidence;
+}
+
+export interface RecentTradeEntry {
+  type: "buy" | "sell" | null;
+  volumeUsd: number | null;
+  txHash: string | null;
+  blockTimestamp: string | null;
+}
+
+export interface SolanaRecentTradesEvidence {
+  recentBuyCount: EvidenceField<number>;
+  recentSellCount: EvidenceField<number>;
+  buyVolumeUsd: EvidenceField<number>;
+  sellVolumeUsd: EvidenceField<number>;
+}
+
+export interface SolanaRecentTradesResult {
+  tokenAddress: string;
+  fetchedAt: string;
+  endpoint: string;
+  trades: RecentTradeEntry[];
+  evidence: SolanaRecentTradesEvidence;
+}
+
 // --- Zod schemas for CoinGecko Onchain JSON:API responses ---
 
 const NullableStringOrNumberSchema = z.union([z.string(), z.number()]).nullable().optional();
@@ -269,6 +340,72 @@ const TokenWithPoolsResponseSchema = z
       })
       .passthrough(),
     included: z.array(IncludedPoolSchema).optional(),
+  })
+  .passthrough();
+
+const TopHolderItemSchema = z
+  .object({
+    rank: NullableStringOrNumberSchema,
+    address: z.string().nullable().optional(),
+    label: z.string().nullable().optional(),
+    amount: NullableStringOrNumberSchema,
+    percentage: NullableStringOrNumberSchema,
+    value: NullableStringOrNumberSchema,
+  })
+  .passthrough();
+
+const TopHoldersResponseSchema = z
+  .object({
+    data: z
+      .object({
+        id: z.string().optional(),
+        type: z.string().optional(),
+        attributes: z
+          .object({
+            last_updated_at: z.string().nullable().optional(),
+            holders: z.array(TopHolderItemSchema).nullable().optional(),
+          })
+          .passthrough(),
+      })
+      .passthrough(),
+  })
+  .passthrough();
+
+const PoolOhlcvResponseSchema = z
+  .object({
+    data: z
+      .object({
+        id: z.string().optional(),
+        type: z.string().optional(),
+        attributes: z
+          .object({
+            ohlcv_list: z.array(z.array(z.unknown())).nullable().optional(),
+          })
+          .passthrough(),
+      })
+      .passthrough(),
+  })
+  .passthrough();
+
+const RecentTradeItemSchema = z
+  .object({
+    id: z.string().optional(),
+    type: z.string().optional(),
+    attributes: z
+      .object({
+        kind: z.string().nullable().optional(),
+        volume_in_usd: NullableStringOrNumberSchema,
+        tx_hash: z.string().nullable().optional(),
+        block_timestamp: z.string().nullable().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+const RecentTradesResponseSchema = z
+  .object({
+    data: z.array(RecentTradeItemSchema),
   })
   .passthrough();
 
@@ -847,6 +984,367 @@ export async function fetchSolanaTokenWithPools(
               source,
               endpoint,
               rawPath: primaryPoolLiquidityPath,
+              fetchedAt,
+            }),
+    },
+  };
+}
+
+/**
+ * Fetches top token holders from
+ * `/onchain/networks/solana/tokens/{address}/top_holders`.
+ */
+export async function fetchSolanaTopHolders(
+  tokenAddress: string,
+  options: { timeoutMs?: number } = {}
+): Promise<SolanaTopHoldersResult> {
+  const path = `/onchain/networks/${SOLANA_NETWORK_ID}/tokens/${encodeURIComponent(tokenAddress)}/top_holders`;
+  const { payload, fetchedAt, endpoint } = await cgFetch(
+    path,
+    {},
+    TopHoldersResponseSchema,
+    options.timeoutMs
+  );
+
+  const source = "COINGECKO_TOP_HOLDERS" as const;
+  const rawHolders = payload.data.attributes.holders ?? [];
+
+  const holders: TopHolderEntry[] = rawHolders.map((h) => ({
+    rank: parseFiniteNumber(h.rank),
+    address: parseNonEmptyString(h.address),
+    label: parseNonEmptyString(h.label),
+    amount: parseFiniteNumber(h.amount),
+    percentage: parseFiniteNumber(h.percentage),
+    valueUsd: parseFiniteNumber(h.value),
+  }));
+
+  const top1Pct = holders.length > 0 ? holders[0].percentage : null;
+  const top10Percentages = holders
+    .slice(0, 10)
+    .map((h) => h.percentage)
+    .filter((pct): pct is number => pct !== null);
+
+  const top10PctSum =
+    top10Percentages.length > 0
+      ? top10Percentages.reduce((acc, val) => acc + val, 0)
+      : null;
+
+  return {
+    tokenAddress,
+    fetchedAt,
+    endpoint,
+    holders,
+    evidence: {
+      top1HolderPct:
+        top1Pct !== null
+          ? okEvidence({
+              id: "cg.top_holders.top1_pct",
+              label: "Top 1 Holder Concentration (%)",
+              value: top1Pct,
+              source,
+              endpoint,
+              rawPath: "data.attributes.holders[0].percentage",
+              fetchedAt,
+            })
+          : unavailableEvidence({
+              id: "cg.top_holders.top1_pct",
+              label: "Top 1 Holder Concentration (%)",
+              source,
+              endpoint,
+              rawPath: "data.attributes.holders[0].percentage",
+              fetchedAt,
+            }),
+      top10HoldersPct:
+        top10PctSum !== null
+          ? okEvidence({
+              id: "cg.top_holders.top10_pct",
+              label: "Top 10 Holders Concentration (%)",
+              value: top10PctSum,
+              source,
+              endpoint,
+              rawPath: "sum(data.attributes.holders[0..9].percentage)",
+              fetchedAt,
+            })
+          : unavailableEvidence({
+              id: "cg.top_holders.top10_pct",
+              label: "Top 10 Holders Concentration (%)",
+              source,
+              endpoint,
+              rawPath: "sum(data.attributes.holders[0..9].percentage)",
+              fetchedAt,
+            }),
+    },
+  };
+}
+
+/**
+ * Fetches OHLCV candles for a Solana pool from
+ * `/onchain/networks/solana/pools/{pool_address}/ohlcv/{timeframe}`.
+ */
+export async function fetchSolanaPoolOhlcv(
+  poolAddress: string,
+  options: {
+    timeframe?: OhlcvTimeframe;
+    aggregate?: number;
+    limit?: number;
+    timeoutMs?: number;
+  } = {}
+): Promise<SolanaPoolOhlcvResult> {
+  const timeframe: OhlcvTimeframe = options.timeframe ?? "hour";
+  const aggregate = options.aggregate ?? 1;
+  const limit = options.limit ?? 24;
+
+  const path = `/onchain/networks/${SOLANA_NETWORK_ID}/pools/${encodeURIComponent(poolAddress)}/ohlcv/${timeframe}`;
+  const { payload, fetchedAt, endpoint } = await cgFetch(
+    path,
+    { aggregate, limit },
+    PoolOhlcvResponseSchema,
+    options.timeoutMs
+  );
+
+  const source = "COINGECKO_OHLCV" as const;
+  const rawList = payload.data.attributes.ohlcv_list;
+
+  const candles: OhlcvCandle[] = [];
+  if (Array.isArray(rawList)) {
+    for (const tuple of rawList) {
+      if (!Array.isArray(tuple) || tuple.length < 6) {
+        continue;
+      }
+      const timestamp = parseFiniteNumber(tuple[0]);
+      const open = parseFiniteNumber(tuple[1]);
+      const high = parseFiniteNumber(tuple[2]);
+      const low = parseFiniteNumber(tuple[3]);
+      const close = parseFiniteNumber(tuple[4]);
+      const volume = parseFiniteNumber(tuple[5]);
+      if (
+        timestamp !== null &&
+        open !== null &&
+        high !== null &&
+        low !== null &&
+        close !== null &&
+        volume !== null
+      ) {
+        candles.push({ timestamp, open, high, low, close, volume });
+      }
+    }
+    candles.sort((a, b) => a.timestamp - b.timestamp);
+  }
+
+  const hasRawList = Array.isArray(rawList);
+  const firstCandle = candles.length > 0 ? candles[0] : null;
+  const lastCandle = candles.length > 0 ? candles[candles.length - 1] : null;
+  const periodChangePct =
+    firstCandle !== null && lastCandle !== null && firstCandle.open > 0
+      ? ((lastCandle.close - firstCandle.open) / firstCandle.open) * 100
+      : null;
+
+  return {
+    poolAddress,
+    timeframe,
+    aggregate,
+    limit,
+    fetchedAt,
+    endpoint,
+    candles,
+    evidence: {
+      candleCount: hasRawList
+        ? okEvidence({
+            id: "cg.ohlcv.candle_count",
+            label: "OHLCV Candle Count",
+            value: candles.length,
+            source,
+            endpoint,
+            rawPath: "data.attributes.ohlcv_list.length",
+            fetchedAt,
+          })
+        : unavailableEvidence({
+            id: "cg.ohlcv.candle_count",
+            label: "OHLCV Candle Count",
+            source,
+            endpoint,
+            rawPath: "data.attributes.ohlcv_list.length",
+            fetchedAt,
+          }),
+      periodPriceChangePct:
+        periodChangePct !== null
+          ? okEvidence({
+              id: "cg.ohlcv.period_price_change_pct",
+              label: "OHLCV Period Price Change (%)",
+              value: periodChangePct,
+              source,
+              endpoint,
+              rawPath: "((last.close - first.open) / first.open) * 100",
+              fetchedAt,
+            })
+          : unavailableEvidence({
+              id: "cg.ohlcv.period_price_change_pct",
+              label: "OHLCV Period Price Change (%)",
+              source,
+              endpoint,
+              rawPath: "((last.close - first.open) / first.open) * 100",
+              fetchedAt,
+            }),
+    },
+  };
+}
+
+/**
+ * Fetches recent DEX trades (latest 15) for a Solana token from
+ * `/onchain/networks/solana/tokens/{address}/trades`.
+ */
+export async function fetchSolanaRecentTrades(
+  tokenAddress: string,
+  options: { timeoutMs?: number } = {}
+): Promise<SolanaRecentTradesResult> {
+  const path = `/onchain/networks/${SOLANA_NETWORK_ID}/tokens/${encodeURIComponent(tokenAddress)}/trades`;
+  const { payload, fetchedAt, endpoint } = await cgFetch(
+    path,
+    {},
+    RecentTradesResponseSchema,
+    options.timeoutMs
+  );
+
+  const source = "COINGECKO_TRADES" as const;
+  const trades: RecentTradeEntry[] = payload.data.slice(0, 15).map((item) => {
+    const attrs = item.attributes;
+    const rawKind = parseNonEmptyString(attrs?.kind)?.toLowerCase();
+    const type: "buy" | "sell" | null =
+      rawKind === "buy" ? "buy" : rawKind === "sell" ? "sell" : null;
+    return {
+      type,
+      volumeUsd: parseFiniteNumber(attrs?.volume_in_usd),
+      txHash: parseNonEmptyString(attrs?.tx_hash),
+      blockTimestamp: parseNonEmptyString(attrs?.block_timestamp),
+    };
+  });
+
+  if (trades.length === 0) {
+    return {
+      tokenAddress,
+      fetchedAt,
+      endpoint,
+      trades,
+      evidence: {
+        recentBuyCount: unavailableEvidence({
+          id: "cg.trades.recent_buy_count",
+          label: "Recent Buy Count (max 15)",
+          source,
+          endpoint,
+          rawPath: "data[0..14].attributes.kind=='buy'",
+          fetchedAt,
+        }),
+        recentSellCount: unavailableEvidence({
+          id: "cg.trades.recent_sell_count",
+          label: "Recent Sell Count (max 15)",
+          source,
+          endpoint,
+          rawPath: "data[0..14].attributes.kind=='sell'",
+          fetchedAt,
+        }),
+        buyVolumeUsd: unavailableEvidence({
+          id: "cg.trades.buy_volume_usd",
+          label: "Recent Buy Volume (USD)",
+          source,
+          endpoint,
+          rawPath: "sum(buy.attributes.volume_in_usd)",
+          fetchedAt,
+        }),
+        sellVolumeUsd: unavailableEvidence({
+          id: "cg.trades.sell_volume_usd",
+          label: "Recent Sell Volume (USD)",
+          source,
+          endpoint,
+          rawPath: "sum(sell.attributes.volume_in_usd)",
+          fetchedAt,
+        }),
+      },
+    };
+  }
+
+  const buys = trades.filter((t) => t.type === "buy");
+  const sells = trades.filter((t) => t.type === "sell");
+
+  const buyVols = buys
+    .map((t) => t.volumeUsd)
+    .filter((v): v is number => v !== null);
+  const sellVols = sells
+    .map((t) => t.volumeUsd)
+    .filter((v): v is number => v !== null);
+
+  const buyVolSum =
+    buys.length === 0
+      ? 0
+      : buyVols.length > 0
+        ? buyVols.reduce((acc, v) => acc + v, 0)
+        : null;
+  const sellVolSum =
+    sells.length === 0
+      ? 0
+      : sellVols.length > 0
+        ? sellVols.reduce((acc, v) => acc + v, 0)
+        : null;
+
+  return {
+    tokenAddress,
+    fetchedAt,
+    endpoint,
+    trades,
+    evidence: {
+      recentBuyCount: okEvidence({
+        id: "cg.trades.recent_buy_count",
+        label: "Recent Buy Count (max 15)",
+        value: buys.length,
+        source,
+        endpoint,
+        rawPath: "data[0..14].attributes.kind=='buy'",
+        fetchedAt,
+      }),
+      recentSellCount: okEvidence({
+        id: "cg.trades.recent_sell_count",
+        label: "Recent Sell Count (max 15)",
+        value: sells.length,
+        source,
+        endpoint,
+        rawPath: "data[0..14].attributes.kind=='sell'",
+        fetchedAt,
+      }),
+      buyVolumeUsd:
+        buyVolSum !== null
+          ? okEvidence({
+              id: "cg.trades.buy_volume_usd",
+              label: "Recent Buy Volume (USD)",
+              value: buyVolSum,
+              source,
+              endpoint,
+              rawPath: "sum(buy.attributes.volume_in_usd)",
+              fetchedAt,
+            })
+          : unavailableEvidence({
+              id: "cg.trades.buy_volume_usd",
+              label: "Recent Buy Volume (USD)",
+              source,
+              endpoint,
+              rawPath: "sum(buy.attributes.volume_in_usd)",
+              fetchedAt,
+            }),
+      sellVolumeUsd:
+        sellVolSum !== null
+          ? okEvidence({
+              id: "cg.trades.sell_volume_usd",
+              label: "Recent Sell Volume (USD)",
+              value: sellVolSum,
+              source,
+              endpoint,
+              rawPath: "sum(sell.attributes.volume_in_usd)",
+              fetchedAt,
+            })
+          : unavailableEvidence({
+              id: "cg.trades.sell_volume_usd",
+              label: "Recent Sell Volume (USD)",
+              source,
+              endpoint,
+              rawPath: "sum(sell.attributes.volume_in_usd)",
               fetchedAt,
             }),
     },

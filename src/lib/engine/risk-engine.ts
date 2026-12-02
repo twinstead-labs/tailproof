@@ -1,0 +1,604 @@
+import type {
+  SolanaPoolOhlcvResult,
+  SolanaRecentTradesResult,
+  SolanaTokenInfoResult,
+  SolanaTokenPoolsResult,
+  SolanaTopHoldersResult,
+} from "@/lib/clients/coingecko";
+import type { JupiterRoundTripResult } from "@/lib/clients/jupiter";
+import type { SolanaMintOnchainResult } from "@/lib/clients/solana-rpc";
+import {
+  type EvidenceField,
+  type RiskFlag,
+  type Verdict,
+  okEvidence,
+  unavailableEvidence,
+} from "@/lib/types/evidence";
+
+export const TAILPROOF_ATTRIBUTION = "Powered by CoinGecko API";
+export const TAILPROOF_DISCLAIMER =
+  "Risk scores, flags, and PASS/WARN/BLOCK verdicts are computed by TailProof — not CoinGecko fields.";
+
+export interface SourceErrorEntry {
+  source: string;
+  code: string;
+  message: string;
+}
+
+export interface RiskEngineInput {
+  tokenAddress: string;
+  evaluatedAt?: string;
+  tokenInfo?: SolanaTokenInfoResult | null;
+  tokenPools?: SolanaTokenPoolsResult | null;
+  topHolders?: SolanaTopHoldersResult | null;
+  ohlcv?: SolanaPoolOhlcvResult | null;
+  recentTrades?: SolanaRecentTradesResult | null;
+  onchain?: SolanaMintOnchainResult | null;
+  executionGuard?: JupiterRoundTripResult | null;
+  sourceErrors?: SourceErrorEntry[];
+}
+
+export interface ComputedMetrics {
+  liquidityToFdvPct: EvidenceField<number>;
+  effectiveTop10Pct: EvidenceField<number>;
+}
+
+export interface TokenAuditPacket {
+  tokenAddress: string;
+  evaluatedAt: string;
+  latencyMs: number | null;
+  verdict: Verdict;
+  riskScore: number;
+  riskFlags: RiskFlag[];
+  computedMetrics: ComputedMetrics;
+  missingEvidenceIds: string[];
+  evidenceMap: Record<string, EvidenceField<unknown>>;
+  pillars: {
+    tokenInfo: SolanaTokenInfoResult | null;
+    tokenPools: SolanaTokenPoolsResult | null;
+    topHolders: SolanaTopHoldersResult | null;
+    ohlcv: SolanaPoolOhlcvResult | null;
+    recentTrades: SolanaRecentTradesResult | null;
+    onchain: SolanaMintOnchainResult | null;
+    executionGuard: JupiterRoundTripResult | null;
+  };
+  sourceErrors: SourceErrorEntry[];
+  attribution: string;
+  disclaimer: string;
+}
+
+function registerFields(
+  registry: Record<string, EvidenceField<unknown>>,
+  fields: Array<EvidenceField<unknown> | null | undefined>
+) {
+  for (const field of fields) {
+    if (field) {
+      registry[field.id] = field;
+    }
+  }
+}
+
+/**
+ * Pure deterministic risk evaluation engine.
+ * Computes liquidity ratios, rule-based risk flags with exact evidence provenance,
+ * clamped 0-100 risk score, and fail-closed PASS / WARN / BLOCK / INSUFFICIENT_DATA verdict.
+ */
+export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
+  const evaluatedAt = input.evaluatedAt ?? new Date().toISOString();
+  const tokenInfo = input.tokenInfo ?? null;
+  const tokenPools = input.tokenPools ?? null;
+  const topHolders = input.topHolders ?? null;
+  const ohlcv = input.ohlcv ?? null;
+  const recentTrades = input.recentTrades ?? null;
+  const onchain = input.onchain ?? null;
+  const executionGuard = input.executionGuard ?? null;
+
+  // 1. Collect every EvidenceField from all available pillars into O(1) registry
+  const evidenceMap: Record<string, EvidenceField<unknown>> = {};
+
+  if (tokenInfo) {
+    registerFields(evidenceMap, [
+      tokenInfo.evidence.name,
+      tokenInfo.evidence.symbol,
+      tokenInfo.evidence.imageUrl,
+      tokenInfo.evidence.gtScore,
+      tokenInfo.evidence.mintAuthority,
+      tokenInfo.evidence.freezeAuthority,
+      tokenInfo.evidence.holders,
+    ]);
+  }
+
+  if (tokenPools) {
+    registerFields(evidenceMap, [
+      tokenPools.evidence.priceUsd,
+      tokenPools.evidence.fdvUsd,
+      tokenPools.evidence.marketCapUsd,
+      tokenPools.evidence.totalReserveInUsd,
+      tokenPools.evidence.primaryPoolAddress,
+      tokenPools.evidence.primaryPoolLiquidityUsd,
+    ]);
+  }
+
+  if (topHolders) {
+    registerFields(evidenceMap, [
+      topHolders.evidence.top1HolderPct,
+      topHolders.evidence.top10HoldersPct,
+    ]);
+  }
+
+  if (ohlcv) {
+    registerFields(evidenceMap, [
+      ohlcv.evidence.candleCount,
+      ohlcv.evidence.periodPriceChangePct,
+    ]);
+  }
+
+  if (recentTrades) {
+    registerFields(evidenceMap, [
+      recentTrades.evidence.recentBuyCount,
+      recentTrades.evidence.recentSellCount,
+      recentTrades.evidence.buyVolumeUsd,
+      recentTrades.evidence.sellVolumeUsd,
+    ]);
+  }
+
+  if (onchain) {
+    registerFields(evidenceMap, [
+      onchain.evidence.tokenProgram,
+      onchain.evidence.decimals,
+      onchain.evidence.supplyRaw,
+      onchain.evidence.mintAuthority,
+      onchain.evidence.freezeAuthority,
+    ]);
+    if (onchain.token2022Extensions) {
+      registerFields(evidenceMap, [
+        onchain.token2022Extensions.detectedExtensions,
+        onchain.token2022Extensions.permanentDelegate,
+        onchain.token2022Extensions.transferFeeConfig,
+        onchain.token2022Extensions.transferHook,
+      ]);
+    }
+  }
+
+  if (executionGuard) {
+    registerFields(evidenceMap, [
+      executionGuard.returnSol,
+      executionGuard.roundTripLossPct,
+      executionGuard.sellRouteBlocked,
+      executionGuard.impliedBuyPriceSol,
+      executionGuard.cgBuySpreadPct,
+      executionGuard.leg1.outAmountRaw,
+      executionGuard.leg1.priceImpactPct,
+      executionGuard.leg1.routeCount,
+    ]);
+    if (executionGuard.leg2) {
+      registerFields(evidenceMap, [
+        executionGuard.leg2.outAmountRaw,
+        executionGuard.leg2.priceImpactPct,
+        executionGuard.leg2.routeCount,
+      ]);
+    }
+  }
+
+  // 2. Deterministic computed metrics
+  const totalReserveField = tokenPools?.evidence.totalReserveInUsd;
+  const primaryPoolLiqField = tokenPools?.evidence.primaryPoolLiquidityUsd;
+  const fdvField = tokenPools?.evidence.fdvUsd;
+
+  const effectiveLiqField =
+    totalReserveField &&
+    totalReserveField.status === "OK" &&
+    totalReserveField.value !== null
+      ? totalReserveField
+      : primaryPoolLiqField &&
+          primaryPoolLiqField.status === "OK" &&
+          primaryPoolLiqField.value !== null
+        ? primaryPoolLiqField
+        : null;
+
+  const effectiveLiquidityUsd = effectiveLiqField?.value ?? null;
+  const fdvUsd =
+    fdvField && fdvField.status === "OK" ? fdvField.value : null;
+
+  const liquidityToFdvPct: EvidenceField<number> =
+    effectiveLiquidityUsd !== null && fdvUsd !== null && fdvUsd > 0
+      ? okEvidence({
+          id: "tp.computed.liquidity_to_fdv_pct",
+          label: "Liquidity to FDV Ratio (%)",
+          value: (effectiveLiquidityUsd / fdvUsd) * 100,
+          source: "TAILPROOF_COMPUTED",
+          endpoint: effectiveLiqField?.endpoint ?? "TAILPROOF_RISK_ENGINE",
+          rawPath: `(${effectiveLiqField?.id ?? "liquidity"} / cg.token.fdv_usd) * 100`,
+          fetchedAt: evaluatedAt,
+        })
+      : unavailableEvidence({
+          id: "tp.computed.liquidity_to_fdv_pct",
+          label: "Liquidity to FDV Ratio (%)",
+          source: "TAILPROOF_COMPUTED",
+          endpoint: fdvField?.endpoint ?? "TAILPROOF_RISK_ENGINE",
+          rawPath: "(effectiveLiquidityUsd / fdvUsd) * 100",
+          fetchedAt: evaluatedAt,
+          error:
+            effectiveLiquidityUsd === null
+              ? "Effective liquidity USD is unavailable."
+              : "FDV USD is missing or non-positive.",
+        });
+
+  const topHolders10Field = topHolders?.evidence.top10HoldersPct;
+  const infoHoldersField = tokenInfo?.evidence.holders;
+  const infoTop10Val =
+    infoHoldersField?.status === "OK"
+      ? (infoHoldersField.value?.top10Pct ?? null)
+      : null;
+
+  let effectiveTop10Pct: EvidenceField<number>;
+  let effectiveTop10SourceIds: string[] = [];
+
+  if (
+    topHolders10Field &&
+    topHolders10Field.status === "OK" &&
+    topHolders10Field.value !== null
+  ) {
+    effectiveTop10Pct = okEvidence({
+      id: "tp.computed.effective_top10_pct",
+      label: "Top 10 Holder Concentration (%)",
+      value: topHolders10Field.value,
+      source: "COINGECKO_TOP_HOLDERS",
+      endpoint: topHolders10Field.endpoint,
+      rawPath: topHolders10Field.rawPath,
+      fetchedAt: topHolders10Field.fetchedAt,
+    });
+    effectiveTop10SourceIds = [
+      "tp.computed.effective_top10_pct",
+      topHolders10Field.id,
+    ];
+  } else if (infoHoldersField && infoTop10Val !== null) {
+    effectiveTop10Pct = okEvidence({
+      id: "tp.computed.effective_top10_pct",
+      label: "Top 10 Holder Concentration (%)",
+      value: infoTop10Val,
+      source: "COINGECKO_TOKEN_INFO",
+      endpoint: infoHoldersField.endpoint,
+      rawPath: `${infoHoldersField.rawPath}.distribution_percentage.top_10`,
+      fetchedAt: infoHoldersField.fetchedAt,
+    });
+    effectiveTop10SourceIds = [
+      "tp.computed.effective_top10_pct",
+      infoHoldersField.id,
+    ];
+  } else {
+    effectiveTop10Pct = unavailableEvidence({
+      id: "tp.computed.effective_top10_pct",
+      label: "Top 10 Holder Concentration (%)",
+      source: "TAILPROOF_COMPUTED",
+      endpoint: "TAILPROOF_RISK_ENGINE",
+      rawPath: "topHolders.top10HoldersPct ?? tokenInfo.holders.top10Pct",
+      fetchedAt: evaluatedAt,
+    });
+  }
+
+  registerFields(evidenceMap, [liquidityToFdvPct, effectiveTop10Pct]);
+
+  // 3. Deterministic Risk Rules
+  const riskFlags: RiskFlag[] = [];
+  let rawScore = 0;
+
+  // --- Execution Guard (Jupiter Round-Trip) ---
+  const sellBlockedField = executionGuard?.sellRouteBlocked;
+  const sellBlocked =
+    sellBlockedField?.status === "OK" && sellBlockedField.value === true;
+
+  if (sellBlocked && sellBlockedField) {
+    rawScore += 60;
+    riskFlags.push({
+      code: "SELL_ROUTE_BLOCKED",
+      severity: "CRITICAL",
+      title: "Sell Route Blocked (Honeypot Signal)",
+      detail:
+        "Jupiter buy simulation succeeded, but the immediate sell simulation returned NO_ROUTE. Token may have frozen transfers or one-way liquidity.",
+      evidenceIds: [
+        sellBlockedField.id,
+        executionGuard?.leg1.outAmountRaw.id ?? "jup.leg1.out_amount",
+      ],
+    });
+  }
+
+  const lossField = executionGuard?.roundTripLossPct;
+  const roundTripLossPct =
+    lossField?.status === "OK" ? lossField.value : null;
+
+  if (roundTripLossPct !== null && lossField) {
+    if (roundTripLossPct > 15) {
+      rawScore += 45;
+      riskFlags.push({
+        code: "EXTREME_ROUNDTRIP_LOSS",
+        severity: "CRITICAL",
+        title: "Extreme Round-Trip Execution Loss",
+        detail: `Simulated ${executionGuard?.solAmount ?? 1} SOL round-trip loses ${roundTripLossPct.toFixed(2)}% (> 15% threshold).`,
+        evidenceIds: [lossField.id],
+      });
+    } else if (roundTripLossPct > 5) {
+      rawScore += 20;
+      riskFlags.push({
+        code: "ELEVATED_ROUNDTRIP_LOSS",
+        severity: "WARN",
+        title: "Elevated Round-Trip Execution Loss",
+        detail: `Simulated ${executionGuard?.solAmount ?? 1} SOL round-trip loses ${roundTripLossPct.toFixed(2)}% (> 5% threshold).`,
+        evidenceIds: [lossField.id],
+      });
+    }
+  }
+
+  const spreadField = executionGuard?.cgBuySpreadPct;
+  const cgBuySpreadPct =
+    spreadField?.status === "OK" ? spreadField.value : null;
+
+  if (cgBuySpreadPct !== null && spreadField && Math.abs(cgBuySpreadPct) > 5) {
+    rawScore += 15;
+    riskFlags.push({
+      code: "CG_JUPITER_SPREAD_DEVIATION",
+      severity: "WARN",
+      title: "CoinGecko vs Jupiter Spot Spread Deviation",
+      detail: `Implied Jupiter execution price deviates by ${cgBuySpreadPct.toFixed(2)}% from CoinGecko spot (> 5% threshold).`,
+      evidenceIds: [spreadField.id],
+    });
+  }
+
+  // --- Liquidity & Valuation ---
+  const liqToFdvVal =
+    liquidityToFdvPct.status === "OK" ? liquidityToFdvPct.value : null;
+
+  if (liqToFdvVal !== null && effectiveLiqField && fdvField) {
+    if (liqToFdvVal < 0.5) {
+      rawScore += 40;
+      riskFlags.push({
+        code: "CRITICAL_LIQ_TO_FDV",
+        severity: "CRITICAL",
+        title: "Critically Thin Liquidity vs FDV",
+        detail: `Liquidity-to-FDV ratio is ${liqToFdvVal.toFixed(2)}% (< 0.5% critical floor). High slippage and exit-liquidity risk.`,
+        evidenceIds: [liquidityToFdvPct.id, effectiveLiqField.id, fdvField.id],
+      });
+    } else if (liqToFdvVal < 2.0) {
+      rawScore += 20;
+      riskFlags.push({
+        code: "THIN_LIQ_TO_FDV",
+        severity: "WARN",
+        title: "Thin Liquidity vs FDV",
+        detail: `Liquidity-to-FDV ratio is ${liqToFdvVal.toFixed(2)}% (< 2.0% threshold).`,
+        evidenceIds: [liquidityToFdvPct.id, effectiveLiqField.id, fdvField.id],
+      });
+    }
+  }
+
+  if (
+    effectiveLiquidityUsd !== null &&
+    effectiveLiqField &&
+    effectiveLiquidityUsd < 25000
+  ) {
+    rawScore += 20;
+    riskFlags.push({
+      code: "LOW_ABSOLUTE_LIQUIDITY",
+      severity: "WARN",
+      title: "Low Absolute Pool Liquidity",
+      detail: `Effective USD liquidity is $${effectiveLiquidityUsd.toLocaleString("en-US", { maximumFractionDigits: 2 })} (< $25,000 threshold).`,
+      evidenceIds: [effectiveLiqField.id],
+    });
+  }
+
+  // --- Modern Solana On-Chain Checks (RPC) ---
+  const ext = onchain?.token2022Extensions;
+  if (ext) {
+    const permField = ext.permanentDelegate;
+    if (permField.status === "OK" && permField.value?.active === true) {
+      rawScore += 40;
+      riskFlags.push({
+        code: "TOKEN2022_PERMANENT_DELEGATE",
+        severity: "CRITICAL",
+        title: "Token-2022 Permanent Delegate Active",
+        detail:
+          "Mint retains an active PermanentDelegate (authority can transfer or burn tokens from any wallet; expected for some regulated stablecoins, critical rug risk on unverified long-tail tokens).",
+        evidenceIds: [permField.id],
+      });
+    }
+
+    const hookField = ext.transferHook;
+    if (
+      hookField.status === "OK" &&
+      hookField.value?.active === true &&
+      hookField.value.programId !== null
+    ) {
+      rawScore += 35;
+      riskFlags.push({
+        code: "TOKEN2022_TRANSFER_HOOK_ACTIVE",
+        severity: "CRITICAL",
+        title: "Token-2022 Transfer Hook Active",
+        detail: `Mint executes custom external TransferHook program (${hookField.value.programId}) on every transfer.`,
+        evidenceIds: [hookField.id],
+      });
+    }
+
+    const feeField = ext.transferFeeConfig;
+    if (feeField.status === "OK" && feeField.value) {
+      const feeBps = feeField.value.feeBasisPoints;
+      const feeAuthority = feeField.value.transferFeeConfigAuthority;
+
+      if (feeBps !== null && feeBps >= 500) {
+        rawScore += 35;
+        riskFlags.push({
+          code: "TOKEN2022_HIGH_TRANSFER_FEE",
+          severity: "CRITICAL",
+          title: "Token-2022 High Transfer Fee",
+          detail: `Mint enforces a ${(feeBps / 100).toFixed(2)}% (${feeBps} bps) transfer fee (>= 5% threshold).`,
+          evidenceIds: [feeField.id],
+        });
+      } else if (
+        (feeBps !== null && feeBps > 0 && feeBps < 500) ||
+        ((feeBps === 0 || feeBps === null) && feeAuthority !== null)
+      ) {
+        rawScore += 15;
+        riskFlags.push({
+          code: "TOKEN2022_TRANSFER_FEE_OR_MUTABLE",
+          severity: "WARN",
+          title: "Token-2022 Transfer Fee Active or Mutable",
+          detail:
+            feeBps !== null && feeBps > 0
+              ? `Mint enforces a ${(feeBps / 100).toFixed(2)}% (${feeBps} bps) transfer fee.`
+              : `Mint retains an active transferFeeConfigAuthority (${feeAuthority}) that can raise transfer fees.`,
+          evidenceIds: [feeField.id],
+        });
+      }
+    }
+  }
+
+  const mintAuthField = onchain?.evidence.mintAuthority;
+  if (
+    mintAuthField &&
+    mintAuthField.status === "OK" &&
+    mintAuthField.value !== null &&
+    mintAuthField.value !== "REVOKED"
+  ) {
+    rawScore += 20;
+    riskFlags.push({
+      code: "MINT_AUTHORITY_ACTIVE",
+      severity: "WARN",
+      title: "Mint Authority Not Revoked",
+      detail: `Active mint authority (${mintAuthField.value}) can mint additional token supply.`,
+      evidenceIds: [mintAuthField.id],
+    });
+  }
+
+  const freezeAuthField = onchain?.evidence.freezeAuthority;
+  if (
+    freezeAuthField &&
+    freezeAuthField.status === "OK" &&
+    freezeAuthField.value !== null &&
+    freezeAuthField.value !== "REVOKED"
+  ) {
+    rawScore += 20;
+    riskFlags.push({
+      code: "FREEZE_AUTHORITY_ACTIVE",
+      severity: "WARN",
+      title: "Freeze Authority Not Revoked",
+      detail: `Active freeze authority (${freezeAuthField.value}) can freeze holder token accounts.`,
+      evidenceIds: [freezeAuthField.id],
+    });
+  }
+
+  // --- Holder Concentration & Market Quality ---
+  const top10Val =
+    effectiveTop10Pct.status === "OK" ? effectiveTop10Pct.value : null;
+
+  if (top10Val !== null) {
+    if (top10Val > 70) {
+      rawScore += 20;
+      riskFlags.push({
+        code: "EXTREME_HOLDER_CONCENTRATION",
+        severity: "WARN",
+        title: "Extreme Top-10 Holder Concentration",
+        detail: `Top 10 holders control ${top10Val.toFixed(2)}% of supply (> 70% threshold).`,
+        evidenceIds: effectiveTop10SourceIds,
+      });
+    } else if (top10Val > 50) {
+      rawScore += 10;
+      riskFlags.push({
+        code: "HIGH_HOLDER_CONCENTRATION",
+        severity: "WARN",
+        title: "High Top-10 Holder Concentration",
+        detail: `Top 10 holders control ${top10Val.toFixed(2)}% of supply (> 50% threshold).`,
+        evidenceIds: effectiveTop10SourceIds,
+      });
+    }
+  }
+
+  const gtScoreField = tokenInfo?.evidence.gtScore;
+  if (
+    gtScoreField &&
+    gtScoreField.status === "OK" &&
+    gtScoreField.value !== null &&
+    gtScoreField.value < 40
+  ) {
+    rawScore += 15;
+    riskFlags.push({
+      code: "LOW_GT_SCORE",
+      severity: "WARN",
+      title: "Low GeckoTerminal Quality Score",
+      detail: `GeckoTerminal score is ${gtScoreField.value.toFixed(1)} (< 40 threshold).`,
+      evidenceIds: [gtScoreField.id],
+    });
+  }
+
+  // 4. Fail-Closed Completeness & Missing Evidence Tracking
+  const missingEvidenceIds = Object.values(evidenceMap)
+    .filter((field) => field.status !== "OK")
+    .map((field) => field.id);
+
+  const hasOnchain = Boolean(onchain?.ok);
+  const hasMarket = Boolean(
+    tokenPools &&
+      (tokenPools.evidence.priceUsd.status === "OK" ||
+        tokenPools.evidence.fdvUsd.status === "OK" ||
+        tokenPools.evidence.totalReserveInUsd.status === "OK" ||
+        tokenPools.evidence.primaryPoolLiquidityUsd.status === "OK")
+  );
+
+  const insufficientData = !hasOnchain && !hasMarket;
+  if (insufficientData) {
+    riskFlags.push({
+      code: "INSUFFICIENT_EVIDENCE",
+      severity: "WARN",
+      title: "Insufficient On-Chain and Market Evidence",
+      detail:
+        "Both Solana on-chain mint verification and CoinGecko market data are unavailable. Failing closed with INSUFFICIENT_DATA.",
+      evidenceIds: missingEvidenceIds,
+    });
+  }
+
+  // 5. Score & Verdict (100% Deterministic)
+  const riskScore = Math.max(0, Math.min(100, rawScore));
+  const hasCriticalFlag = riskFlags.some((f) => f.severity === "CRITICAL");
+  const hasWarnFlag = riskFlags.some((f) => f.severity === "WARN");
+
+  let verdict: Verdict;
+  if (insufficientData) {
+    verdict = "INSUFFICIENT_DATA";
+  } else if (
+    sellBlocked ||
+    (roundTripLossPct !== null && roundTripLossPct > 15) ||
+    (liqToFdvVal !== null && liqToFdvVal < 0.5) ||
+    hasCriticalFlag ||
+    riskScore >= 65
+  ) {
+    verdict = "BLOCK";
+  } else if (riskScore >= 20 || hasWarnFlag) {
+    verdict = "WARN";
+  } else {
+    verdict = "PASS";
+  }
+
+  return {
+    tokenAddress: input.tokenAddress,
+    evaluatedAt,
+    latencyMs: null,
+    verdict,
+    riskScore,
+    riskFlags,
+    computedMetrics: {
+      liquidityToFdvPct,
+      effectiveTop10Pct,
+    },
+    missingEvidenceIds,
+    evidenceMap,
+    pillars: {
+      tokenInfo,
+      tokenPools,
+      topHolders,
+      ohlcv,
+      recentTrades,
+      onchain,
+      executionGuard,
+    },
+    sourceErrors: input.sourceErrors ?? [],
+    attribution: TAILPROOF_ATTRIBUTION,
+    disclaimer: TAILPROOF_DISCLAIMER,
+  };
+}
