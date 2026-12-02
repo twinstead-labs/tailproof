@@ -8,9 +8,11 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/lib/engine/__tests__/risk-engine.test.ts"
+    "test": "tsx --test src/lib/engine/__tests__/risk-engine.test.ts src/lib/agent/__tests__/citation-guard.test.ts"
   },
   "dependencies": {
+    "@ai-sdk/google": "^4.0.130",
+    "ai": "^7.0.187",
     "next": "16.4.6",
     "react": "19.3.0",
     "react-dom": "19.3.0",

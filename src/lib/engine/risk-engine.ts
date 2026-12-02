@@ -350,14 +350,33 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
 
   if (liqToFdvVal !== null && effectiveLiqField && fdvField) {
     if (liqToFdvVal < 0.5) {
-      rawScore += 40;
-      riskFlags.push({
-        code: "CRITICAL_LIQ_TO_FDV",
-        severity: "CRITICAL",
-        title: "Critically Thin Liquidity vs FDV",
-        detail: `Liquidity-to-FDV ratio is ${liqToFdvVal.toFixed(2)}% (< 0.5% critical floor). High slippage and exit-liquidity risk.`,
-        evidenceIds: [liquidityToFdvPct.id, effectiveLiqField.id, fdvField.id],
-      });
+      if (effectiveLiquidityUsd !== null && effectiveLiquidityUsd >= 1_000_000) {
+        rawScore += 15;
+        riskFlags.push({
+          code: "LOW_DEX_FLOAT_VS_FDV",
+          severity: "WARN",
+          title: "Low DEX Liquidity vs FDV (Substantial Pool Depth)",
+          detail: `Liquidity-to-FDV ratio is ${liqToFdvVal.toFixed(2)}% (< 0.5%), but on-chain DEX liquidity is substantial ($${effectiveLiquidityUsd.toLocaleString("en-US", { maximumFractionDigits: 0 })} >= $1M); low DEX-to-FDV ratio may reflect CEX-dominated liquidity or locked supply.`,
+          evidenceIds: [
+            liquidityToFdvPct.id,
+            effectiveLiqField.id,
+            fdvField.id,
+          ],
+        });
+      } else {
+        rawScore += 40;
+        riskFlags.push({
+          code: "CRITICAL_LIQ_TO_FDV",
+          severity: "CRITICAL",
+          title: "Critically Thin Liquidity vs FDV",
+          detail: `Liquidity-to-FDV ratio is ${liqToFdvVal.toFixed(2)}% (< 0.5% critical floor) with under $1M DEX liquidity. High slippage and exit-liquidity risk.`,
+          evidenceIds: [
+            liquidityToFdvPct.id,
+            effectiveLiqField.id,
+            fdvField.id,
+          ],
+        });
+      }
     } else if (liqToFdvVal < 2.0) {
       rawScore += 20;
       riskFlags.push({
@@ -564,7 +583,10 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
   } else if (
     sellBlocked ||
     (roundTripLossPct !== null && roundTripLossPct > 15) ||
-    (liqToFdvVal !== null && liqToFdvVal < 0.5) ||
+    (liqToFdvVal !== null &&
+      liqToFdvVal < 0.5 &&
+      effectiveLiquidityUsd !== null &&
+      effectiveLiquidityUsd < 1_000_000) ||
     hasCriticalFlag ||
     riskScore >= 65
   ) {

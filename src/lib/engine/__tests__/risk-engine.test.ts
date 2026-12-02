@@ -643,4 +643,31 @@ describe("TailProof Deterministic Risk Engine", () => {
       packet.missingEvidenceIds.includes("tp.computed.liquidity_to_fdv_pct")
     );
   });
+
+  it("6. calibrates blue-chip tokens (Liq/FDV < 0.5% with >= $1M DEX liquidity) as LOW_DEX_FLOAT_VS_FDV WARN instead of BLOCK", () => {
+    const packet = evaluateTokenRisk({
+      tokenAddress: TEST_MINT,
+      evaluatedAt: TEST_TS,
+      tokenInfo: buildCleanTokenInfo(),
+      tokenPools: buildCleanTokenPools({
+        fdvUsd: 1_000_000_000,
+        totalReserveInUsd: 2_000_000, // 0.2% Liq/FDV, >= $1M DEX depth
+      }),
+      topHolders: buildCleanTopHolders(),
+      onchain: buildCleanOnchain(),
+      executionGuard: buildExecutionGuard({ roundTripLossPct: 0.4 }),
+    });
+
+    assert.equal(packet.verdict, "WARN");
+    assert.equal(
+      packet.riskFlags.some((f) => f.code === "CRITICAL_LIQ_TO_FDV"),
+      false
+    );
+    const blueChipFlag = packet.riskFlags.find(
+      (f) => f.code === "LOW_DEX_FLOAT_VS_FDV"
+    );
+    assert.ok(blueChipFlag, "Expected LOW_DEX_FLOAT_VS_FDV flag");
+    assert.equal(blueChipFlag.severity, "WARN");
+    assert.match(blueChipFlag.detail, /CEX-dominated liquidity|locked supply/);
+  });
 });

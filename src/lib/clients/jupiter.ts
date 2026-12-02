@@ -16,7 +16,8 @@ export const WSOL_MINT = "So11111111111111111111111111111111111111112";
 export const LAMPORTS_PER_SOL = 1_000_000_000;
 export const DEFAULT_SOL_AMOUNT = 1;
 export const DEFAULT_SLIPPAGE_BPS = 100;
-export const DEFAULT_JUPITER_LEG_TIMEOUT_MS = 2000;
+export const DEFAULT_JUPITER_LEG_TIMEOUT_MS = 1800;
+export const JUPITER_RETRY_BACKOFF_MS = 200;
 
 const SOLANA_BASE58_ADDRESS_PATTERN = /^[1-9A-HJ-NP-Za-km-z]{32,44}$/;
 
@@ -180,183 +181,210 @@ async function fetchJupiterLeg(params: {
   const prefix = params.legName === "leg1" ? "jup.leg1" : "jup.leg2";
   const labelPrefix = params.legName === "leg1" ? "Buy Leg" : "Sell Leg";
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), params.timeoutMs);
+  const maxAttempts = 2;
 
-  try {
-    const response = await fetch(fullUrl, {
-      method: "GET",
-      headers: { Accept: "application/json" },
-      cache: "no-store",
-      signal: controller.signal,
-    });
-    const fetchedAt = new Date().toISOString();
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), params.timeoutMs);
 
-    if (!response.ok) {
-      const rawText = await response.text().catch(() => "");
-      let parsedMsg: string | null = null;
-      try {
-        const jsonErr = JupiterErrorBodySchema.safeParse(JSON.parse(rawText));
-        if (jsonErr.success) {
-          parsedMsg =
-            parseNonEmptyString(jsonErr.data.error) ??
-            parseNonEmptyString(jsonErr.data.message) ??
-            parseNonEmptyString(jsonErr.data.errorCode);
-        }
-      } catch {
-        // Ignore non-JSON error body
-      }
-
-      if (response.status === 429) {
-        return buildEmptyLeg(
-          params.legName,
-          endpoint,
-          fetchedAt,
-          "RATE_LIMITED",
-          parsedMsg ?? "Jupiter quote API rate limit exceeded (HTTP 429).",
-          response.status
-        );
-      }
-
-      if (isNoRouteErrorBody(response.status, rawText)) {
-        return buildEmptyLeg(
-          params.legName,
-          endpoint,
-          fetchedAt,
-          "NO_ROUTE",
-          parsedMsg ?? "Jupiter found no swap route for this pair and amount.",
-          response.status
-        );
-      }
-
-      return buildEmptyLeg(
-        params.legName,
-        endpoint,
-        fetchedAt,
-        "UPSTREAM_ERROR",
-        parsedMsg ?? `Jupiter quote API returned HTTP ${response.status}.`,
-        response.status
-      );
-    }
-
-    let rawJson: unknown;
     try {
-      rawJson = await response.json();
-    } catch {
-      return buildEmptyLeg(
-        params.legName,
+      const response = await fetch(fullUrl, {
+        method: "GET",
+        headers: { Accept: "application/json" },
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      const fetchedAt = new Date().toISOString();
+
+      if (response.status >= 500 && attempt === 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, JUPITER_RETRY_BACKOFF_MS)
+        );
+        continue;
+      }
+
+      if (!response.ok) {
+        const rawText = await response.text().catch(() => "");
+        let parsedMsg: string | null = null;
+        try {
+          const jsonErr = JupiterErrorBodySchema.safeParse(JSON.parse(rawText));
+          if (jsonErr.success) {
+            parsedMsg =
+              parseNonEmptyString(jsonErr.data.error) ??
+              parseNonEmptyString(jsonErr.data.message) ??
+              parseNonEmptyString(jsonErr.data.errorCode);
+          }
+        } catch {
+          // Ignore non-JSON error body
+        }
+
+        if (response.status === 429) {
+          return buildEmptyLeg(
+            params.legName,
+            endpoint,
+            fetchedAt,
+            "RATE_LIMITED",
+            parsedMsg ?? "Jupiter quote API rate limit exceeded (HTTP 429).",
+            response.status
+          );
+        }
+
+        if (isNoRouteErrorBody(response.status, rawText)) {
+          return buildEmptyLeg(
+            params.legName,
+            endpoint,
+            fetchedAt,
+            "NO_ROUTE",
+            parsedMsg ??
+              "Jupiter found no swap route for this pair and amount.",
+            response.status
+          );
+        }
+
+        return buildEmptyLeg(
+          params.legName,
+          endpoint,
+          fetchedAt,
+          "UPSTREAM_ERROR",
+          parsedMsg ?? `Jupiter quote API returned HTTP ${response.status}.`,
+          response.status
+        );
+      }
+
+      let rawJson: unknown;
+      try {
+        rawJson = await response.json();
+      } catch {
+        return buildEmptyLeg(
+          params.legName,
+          endpoint,
+          fetchedAt,
+          "UPSTREAM_ERROR",
+          "Jupiter quote API returned invalid JSON.",
+          response.status
+        );
+      }
+
+      const parsed = JupiterQuoteResponseSchema.safeParse(rawJson);
+      if (!parsed.success) {
+        return buildEmptyLeg(
+          params.legName,
+          endpoint,
+          fetchedAt,
+          "UPSTREAM_ERROR",
+          `Jupiter quote response schema mismatch: ${parsed.error.issues[0]?.message ?? "invalid payload"}`,
+          response.status
+        );
+      }
+
+      const outAmountStr = parseNonEmptyString(parsed.data.outAmount);
+      // Jupiter returns priceImpactPct as a decimal ratio string (e.g. "0.001" = 0.1%).
+      const rawImpactRatio = parseFiniteNumber(parsed.data.priceImpactPct);
+      const priceImpactPctVal =
+        rawImpactRatio !== null ? rawImpactRatio * 100 : null;
+      const routeCountVal = Array.isArray(parsed.data.routePlan)
+        ? parsed.data.routePlan.length
+        : null;
+
+      return {
+        ok: outAmountStr !== null,
         endpoint,
         fetchedAt,
-        "UPSTREAM_ERROR",
-        "Jupiter quote API returned invalid JSON.",
-        response.status
-      );
-    }
+        outAmountRaw:
+          outAmountStr !== null
+            ? okEvidence({
+                id: `${prefix}.out_amount`,
+                label: `${labelPrefix} Out Amount`,
+                value: outAmountStr,
+                source: "JUPITER_QUOTE",
+                endpoint,
+                rawPath: "outAmount",
+                fetchedAt,
+              })
+            : unavailableEvidence({
+                id: `${prefix}.out_amount`,
+                label: `${labelPrefix} Out Amount`,
+                source: "JUPITER_QUOTE",
+                endpoint,
+                rawPath: "outAmount",
+                fetchedAt,
+              }),
+        priceImpactPct:
+          priceImpactPctVal !== null
+            ? okEvidence({
+                id: `${prefix}.price_impact_pct`,
+                label: `${labelPrefix} Price Impact (%)`,
+                value: priceImpactPctVal,
+                source: "JUPITER_QUOTE",
+                endpoint,
+                rawPath: "priceImpactPct (x100)",
+                fetchedAt,
+              })
+            : unavailableEvidence({
+                id: `${prefix}.price_impact_pct`,
+                label: `${labelPrefix} Price Impact (%)`,
+                source: "JUPITER_QUOTE",
+                endpoint,
+                rawPath: "priceImpactPct (x100)",
+                fetchedAt,
+              }),
+        routeCount:
+          routeCountVal !== null
+            ? okEvidence({
+                id: `${prefix}.route_count`,
+                label: `${labelPrefix} Route Hops`,
+                value: routeCountVal,
+                source: "JUPITER_QUOTE",
+                endpoint,
+                rawPath: "routePlan.length",
+                fetchedAt,
+              })
+            : unavailableEvidence({
+                id: `${prefix}.route_count`,
+                label: `${labelPrefix} Route Hops`,
+                source: "JUPITER_QUOTE",
+                endpoint,
+                rawPath: "routePlan.length",
+                fetchedAt,
+              }),
+      };
+    } catch (err: unknown) {
+      if (attempt === 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, JUPITER_RETRY_BACKOFF_MS)
+        );
+        continue;
+      }
 
-    const parsed = JupiterQuoteResponseSchema.safeParse(rawJson);
-    if (!parsed.success) {
-      return buildEmptyLeg(
-        params.legName,
-        endpoint,
-        fetchedAt,
-        "UPSTREAM_ERROR",
-        `Jupiter quote response schema mismatch: ${parsed.error.issues[0]?.message ?? "invalid payload"}`,
-        response.status
-      );
-    }
-
-    const outAmountStr = parseNonEmptyString(parsed.data.outAmount);
-    // Jupiter returns priceImpactPct as a decimal ratio string (e.g. "0.001" = 0.1%).
-    const rawImpactRatio = parseFiniteNumber(parsed.data.priceImpactPct);
-    const priceImpactPctVal =
-      rawImpactRatio !== null ? rawImpactRatio * 100 : null;
-    const routeCountVal = Array.isArray(parsed.data.routePlan)
-      ? parsed.data.routePlan.length
-      : null;
-
-    return {
-      ok: outAmountStr !== null,
-      endpoint,
-      fetchedAt,
-      outAmountRaw:
-        outAmountStr !== null
-          ? okEvidence({
-              id: `${prefix}.out_amount`,
-              label: `${labelPrefix} Out Amount`,
-              value: outAmountStr,
-              source: "JUPITER_QUOTE",
-              endpoint,
-              rawPath: "outAmount",
-              fetchedAt,
-            })
-          : unavailableEvidence({
-              id: `${prefix}.out_amount`,
-              label: `${labelPrefix} Out Amount`,
-              source: "JUPITER_QUOTE",
-              endpoint,
-              rawPath: "outAmount",
-              fetchedAt,
-            }),
-      priceImpactPct:
-        priceImpactPctVal !== null
-          ? okEvidence({
-              id: `${prefix}.price_impact_pct`,
-              label: `${labelPrefix} Price Impact (%)`,
-              value: priceImpactPctVal,
-              source: "JUPITER_QUOTE",
-              endpoint,
-              rawPath: "priceImpactPct (x100)",
-              fetchedAt,
-            })
-          : unavailableEvidence({
-              id: `${prefix}.price_impact_pct`,
-              label: `${labelPrefix} Price Impact (%)`,
-              source: "JUPITER_QUOTE",
-              endpoint,
-              rawPath: "priceImpactPct (x100)",
-              fetchedAt,
-            }),
-      routeCount:
-        routeCountVal !== null
-          ? okEvidence({
-              id: `${prefix}.route_count`,
-              label: `${labelPrefix} Route Hops`,
-              value: routeCountVal,
-              source: "JUPITER_QUOTE",
-              endpoint,
-              rawPath: "routePlan.length",
-              fetchedAt,
-            })
-          : unavailableEvidence({
-              id: `${prefix}.route_count`,
-              label: `${labelPrefix} Route Hops`,
-              source: "JUPITER_QUOTE",
-              endpoint,
-              rawPath: "routePlan.length",
-              fetchedAt,
-            }),
-    };
-  } catch (err: unknown) {
-    const errTime = new Date().toISOString();
-    if (err instanceof Error && err.name === "AbortError") {
+      const errTime = new Date().toISOString();
+      if (err instanceof Error && err.name === "AbortError") {
+        return buildEmptyLeg(
+          params.legName,
+          endpoint,
+          errTime,
+          "TIMEOUT",
+          `Jupiter quote request timed out after ${params.timeoutMs}ms.`
+        );
+      }
       return buildEmptyLeg(
         params.legName,
         endpoint,
         errTime,
-        "TIMEOUT",
-        `Jupiter quote request timed out after ${params.timeoutMs}ms.`
+        "UPSTREAM_ERROR",
+        err instanceof Error ? err.message : "Unknown Jupiter fetch failure."
       );
+    } finally {
+      clearTimeout(timer);
     }
-    return buildEmptyLeg(
-      params.legName,
-      endpoint,
-      errTime,
-      "UPSTREAM_ERROR",
-      err instanceof Error ? err.message : "Unknown Jupiter fetch failure."
-    );
-  } finally {
-    clearTimeout(timer);
   }
+
+  return buildEmptyLeg(
+    params.legName,
+    endpoint,
+    new Date().toISOString(),
+    "UPSTREAM_ERROR",
+    "Jupiter quote request failed after retry."
+  );
 }
 
 /**

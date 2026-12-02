@@ -11,7 +11,8 @@ import {
 } from "@/lib/types/evidence";
 
 export const DEFAULT_SOLANA_RPC_URL = "https://api.mainnet-beta.solana.com";
-export const DEFAULT_SOLANA_RPC_TIMEOUT_MS = 2500;
+export const DEFAULT_SOLANA_RPC_TIMEOUT_MS = 1800;
+export const SOLANA_RPC_RETRY_BACKOFF_MS = 250;
 export const SPL_TOKEN_PROGRAM_ID =
   "TokenkegQfeZyiNwAJbNbGKPFXCWuBvf9Ss623VQ5DA";
 export const TOKEN_2022_PROGRAM_ID =
@@ -397,280 +398,311 @@ export async function fetchSolanaMintOnchain(
 
   const rpcUrl = process.env.SOLANA_RPC_URL?.trim() || DEFAULT_SOLANA_RPC_URL;
   const timeoutMs = options.timeoutMs ?? DEFAULT_SOLANA_RPC_TIMEOUT_MS;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const maxAttempts = 2;
 
-  try {
-    const response = await fetch(rpcUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Accept: "application/json",
-      },
-      body: JSON.stringify({
-        jsonrpc: "2.0",
-        id: 1,
-        method: "getAccountInfo",
-        params: [
-          trimmedMint,
-          { encoding: "jsonParsed", commitment: "confirmed" },
-        ],
-      }),
-      cache: "no-store",
-      signal: controller.signal,
-    });
+  for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
-    const responseTime = new Date().toISOString();
-
-    if (response.status === 429) {
-      const msg = "Solana RPC rate limit exceeded (HTTP 429).";
-      return {
-        ok: false,
-        mintAddress: trimmedMint,
-        fetchedAt: responseTime,
-        endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-        slot: null,
-        evidence: buildFailClosedMintEvidence(responseTime, msg, "ERROR"),
-        token2022Extensions: null,
-        error: { code: "RATE_LIMITED", message: msg },
-      };
-    }
-
-    if (!response.ok) {
-      const msg = `Solana RPC returned HTTP ${response.status}.`;
-      return {
-        ok: false,
-        mintAddress: trimmedMint,
-        fetchedAt: responseTime,
-        endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-        slot: null,
-        evidence: buildFailClosedMintEvidence(responseTime, msg, "ERROR"),
-        token2022Extensions: null,
-        error: { code: "RPC_ERROR", message: msg },
-      };
-    }
-
-    let rawJson: unknown;
     try {
-      rawJson = await response.json();
-    } catch {
-      const msg = "Solana RPC returned invalid JSON.";
-      return {
-        ok: false,
-        mintAddress: trimmedMint,
-        fetchedAt: responseTime,
-        endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-        slot: null,
-        evidence: buildFailClosedMintEvidence(responseTime, msg, "ERROR"),
-        token2022Extensions: null,
-        error: { code: "RPC_ERROR", message: msg },
-      };
-    }
+      const response = await fetch(rpcUrl, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "getAccountInfo",
+          params: [
+            trimmedMint,
+            { encoding: "jsonParsed", commitment: "confirmed" },
+          ],
+        }),
+        cache: "no-store",
+        signal: controller.signal,
+      });
 
-    const parsedRpc = GetAccountInfoResponseSchema.safeParse(rawJson);
-    if (!parsedRpc.success) {
-      const msg = "Solana RPC response schema mismatch.";
-      return {
-        ok: false,
-        mintAddress: trimmedMint,
-        fetchedAt: responseTime,
-        endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-        slot: null,
-        evidence: buildFailClosedMintEvidence(responseTime, msg, "ERROR"),
-        token2022Extensions: null,
-        error: { code: "RPC_ERROR", message: msg },
-      };
-    }
+      const responseTime = new Date().toISOString();
 
-    if (parsedRpc.data.error) {
-      const msg =
-        parsedRpc.data.error.message ??
-        `Solana RPC returned error code ${parsedRpc.data.error.code ?? "unknown"}.`;
-      return {
-        ok: false,
-        mintAddress: trimmedMint,
-        fetchedAt: responseTime,
-        endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-        slot: null,
-        evidence: buildFailClosedMintEvidence(responseTime, msg, "ERROR"),
-        token2022Extensions: null,
-        error: { code: "RPC_ERROR", message: msg },
-      };
-    }
+      if (response.status >= 500 && attempt === 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, SOLANA_RPC_RETRY_BACKOFF_MS)
+        );
+        continue;
+      }
 
-    const slot = parseFiniteNumber(parsedRpc.data.result?.context?.slot);
-    const accountValue = parsedRpc.data.result?.value;
+      if (response.status === 429) {
+        const msg = "Solana RPC rate limit exceeded (HTTP 429).";
+        return {
+          ok: false,
+          mintAddress: trimmedMint,
+          fetchedAt: responseTime,
+          endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+          slot: null,
+          evidence: buildFailClosedMintEvidence(responseTime, msg, "ERROR"),
+          token2022Extensions: null,
+          error: { code: "RATE_LIMITED", message: msg },
+        };
+      }
 
-    if (accountValue === null || accountValue === undefined) {
-      const msg = "Mint account not found on Solana.";
-      return {
-        ok: false,
-        mintAddress: trimmedMint,
-        fetchedAt: responseTime,
-        endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-        slot,
-        evidence: buildFailClosedMintEvidence(
+      if (!response.ok) {
+        const msg = `Solana RPC returned HTTP ${response.status}.`;
+        return {
+          ok: false,
+          mintAddress: trimmedMint,
+          fetchedAt: responseTime,
+          endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+          slot: null,
+          evidence: buildFailClosedMintEvidence(responseTime, msg, "ERROR"),
+          token2022Extensions: null,
+          error: { code: "RPC_ERROR", message: msg },
+        };
+      }
+
+      let rawJson: unknown;
+      try {
+        rawJson = await response.json();
+      } catch {
+        const msg = "Solana RPC returned invalid JSON.";
+        return {
+          ok: false,
+          mintAddress: trimmedMint,
+          fetchedAt: responseTime,
+          endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+          slot: null,
+          evidence: buildFailClosedMintEvidence(responseTime, msg, "ERROR"),
+          token2022Extensions: null,
+          error: { code: "RPC_ERROR", message: msg },
+        };
+      }
+
+      const parsedRpc = GetAccountInfoResponseSchema.safeParse(rawJson);
+      if (!parsedRpc.success) {
+        const msg = "Solana RPC response schema mismatch.";
+        return {
+          ok: false,
+          mintAddress: trimmedMint,
+          fetchedAt: responseTime,
+          endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+          slot: null,
+          evidence: buildFailClosedMintEvidence(responseTime, msg, "ERROR"),
+          token2022Extensions: null,
+          error: { code: "RPC_ERROR", message: msg },
+        };
+      }
+
+      if (parsedRpc.data.error) {
+        const msg =
+          parsedRpc.data.error.message ??
+          `Solana RPC returned error code ${parsedRpc.data.error.code ?? "unknown"}.`;
+        return {
+          ok: false,
+          mintAddress: trimmedMint,
+          fetchedAt: responseTime,
+          endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+          slot: null,
+          evidence: buildFailClosedMintEvidence(responseTime, msg, "ERROR"),
+          token2022Extensions: null,
+          error: { code: "RPC_ERROR", message: msg },
+        };
+      }
+
+      const slot = parseFiniteNumber(parsedRpc.data.result?.context?.slot);
+      const accountValue = parsedRpc.data.result?.value;
+
+      if (accountValue === null || accountValue === undefined) {
+        const msg = "Mint account not found on Solana.";
+        return {
+          ok: false,
+          mintAddress: trimmedMint,
+          fetchedAt: responseTime,
+          endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+          slot,
+          evidence: buildFailClosedMintEvidence(
+            responseTime,
+            msg,
+            "UNAVAILABLE"
+          ),
+          token2022Extensions: null,
+          error: { code: "NOT_FOUND", message: msg },
+        };
+      }
+
+      const owner = parseNonEmptyString(accountValue.owner);
+      const tokenProgram: SolanaTokenProgram =
+        owner === SPL_TOKEN_PROGRAM_ID
+          ? "SPL_TOKEN"
+          : owner === TOKEN_2022_PROGRAM_ID
+            ? "TOKEN_2022"
+            : "UNKNOWN";
+
+      const parsedData = ParsedAccountDataSchema.safeParse(accountValue.data);
+      const parsedType = parsedData.success
+        ? parsedData.data.parsed?.type
+        : undefined;
+      const mintInfo = parsedData.success
+        ? parsedData.data.parsed?.info
+        : undefined;
+
+      if (parsedType !== "mint" || !mintInfo) {
+        const msg = `Account exists (owner: ${owner ?? "unknown"}) but is not a parsed SPL/Token-2022 mint.`;
+        const failEvidence = buildFailClosedMintEvidence(
           responseTime,
           msg,
           "UNAVAILABLE"
-        ),
-        token2022Extensions: null,
-        error: { code: "NOT_FOUND", message: msg },
-      };
-    }
-
-    const owner = parseNonEmptyString(accountValue.owner);
-    const tokenProgram: SolanaTokenProgram =
-      owner === SPL_TOKEN_PROGRAM_ID
-        ? "SPL_TOKEN"
-        : owner === TOKEN_2022_PROGRAM_ID
-          ? "TOKEN_2022"
-          : "UNKNOWN";
-
-    const parsedData = ParsedAccountDataSchema.safeParse(accountValue.data);
-    const parsedType = parsedData.success
-      ? parsedData.data.parsed?.type
-      : undefined;
-    const mintInfo = parsedData.success
-      ? parsedData.data.parsed?.info
-      : undefined;
-
-    if (parsedType !== "mint" || !mintInfo) {
-      const msg = `Account exists (owner: ${owner ?? "unknown"}) but is not a parsed SPL/Token-2022 mint.`;
-      const failEvidence = buildFailClosedMintEvidence(
-        responseTime,
-        msg,
-        "UNAVAILABLE"
-      );
-      if (owner !== null) {
-        failEvidence.tokenProgram = okEvidence({
-          id: "rpc.mint.token_program",
-          label: "Solana Token Program",
-          value: tokenProgram,
-          source: "SOLANA_RPC",
-          endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-          rawPath: "result.value.owner",
+        );
+        if (owner !== null) {
+          failEvidence.tokenProgram = okEvidence({
+            id: "rpc.mint.token_program",
+            label: "Solana Token Program",
+            value: tokenProgram,
+            source: "SOLANA_RPC",
+            endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+            rawPath: "result.value.owner",
+            fetchedAt: responseTime,
+          });
+        }
+        return {
+          ok: false,
+          mintAddress: trimmedMint,
           fetchedAt: responseTime,
-        });
+          endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+          slot,
+          evidence: failEvidence,
+          token2022Extensions: null,
+          error: { code: "NOT_A_MINT", message: msg },
+        };
       }
+
+      const decimalsVal = parseFiniteNumber(mintInfo.decimals);
+      const supplyRawVal = parseNonEmptyString(mintInfo.supply);
+
+      const hasMintAuthKey = Object.prototype.hasOwnProperty.call(
+        mintInfo,
+        "mintAuthority"
+      );
+      const hasFreezeAuthKey = Object.prototype.hasOwnProperty.call(
+        mintInfo,
+        "freezeAuthority"
+      );
+
+      const evidence: SolanaMintOnchainEvidence = {
+        tokenProgram:
+          owner !== null
+            ? okEvidence({
+                id: "rpc.mint.token_program",
+                label: "Solana Token Program",
+                value: tokenProgram,
+                source: "SOLANA_RPC",
+                endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+                rawPath: "result.value.owner",
+                fetchedAt: responseTime,
+              })
+            : unavailableEvidence({
+                id: "rpc.mint.token_program",
+                label: "Solana Token Program",
+                source: "SOLANA_RPC",
+                endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+                rawPath: "result.value.owner",
+                fetchedAt: responseTime,
+              }),
+        decimals:
+          decimalsVal !== null
+            ? okEvidence({
+                id: "rpc.mint.decimals",
+                label: "Mint Decimals",
+                value: decimalsVal,
+                source: "SOLANA_RPC",
+                endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+                rawPath: "result.value.data.parsed.info.decimals",
+                fetchedAt: responseTime,
+              })
+            : unavailableEvidence({
+                id: "rpc.mint.decimals",
+                label: "Mint Decimals",
+                source: "SOLANA_RPC",
+                endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+                rawPath: "result.value.data.parsed.info.decimals",
+                fetchedAt: responseTime,
+              }),
+        supplyRaw:
+          supplyRawVal !== null
+            ? okEvidence({
+                id: "rpc.mint.supply_raw",
+                label: "Mint Raw Supply",
+                value: supplyRawVal,
+                source: "SOLANA_RPC",
+                endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+                rawPath: "result.value.data.parsed.info.supply",
+                fetchedAt: responseTime,
+              })
+            : unavailableEvidence({
+                id: "rpc.mint.supply_raw",
+                label: "Mint Raw Supply",
+                source: "SOLANA_RPC",
+                endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+                rawPath: "result.value.data.parsed.info.supply",
+                fetchedAt: responseTime,
+              }),
+        mintAuthority: parseAuthorityField(
+          "rpc.mint.mint_authority",
+          "On-Chain Mint Authority",
+          "result.value.data.parsed.info.mintAuthority",
+          responseTime,
+          hasMintAuthKey,
+          mintInfo.mintAuthority
+        ),
+        freezeAuthority: parseAuthorityField(
+          "rpc.mint.freeze_authority",
+          "On-Chain Freeze Authority",
+          "result.value.data.parsed.info.freezeAuthority",
+          responseTime,
+          hasFreezeAuthKey,
+          mintInfo.freezeAuthority
+        ),
+      };
+
+      const token2022Extensions =
+        tokenProgram === "TOKEN_2022"
+          ? parseToken2022Extensions(mintInfo.extensions ?? [], responseTime)
+          : null;
+
       return {
-        ok: false,
+        ok: true,
         mintAddress: trimmedMint,
         fetchedAt: responseTime,
         endpoint: SOLANA_RPC_ENDPOINT_LABEL,
         slot,
-        evidence: failEvidence,
-        token2022Extensions: null,
-        error: { code: "NOT_A_MINT", message: msg },
+        evidence,
+        token2022Extensions,
       };
-    }
+    } catch (err: unknown) {
+      if (attempt === 0) {
+        await new Promise((resolve) =>
+          setTimeout(resolve, SOLANA_RPC_RETRY_BACKOFF_MS)
+        );
+        continue;
+      }
 
-    const decimalsVal = parseFiniteNumber(mintInfo.decimals);
-    const supplyRawVal = parseNonEmptyString(mintInfo.supply);
+      const errTime = new Date().toISOString();
+      if (err instanceof Error && err.name === "AbortError") {
+        const msg = `Solana RPC request timed out after ${timeoutMs}ms.`;
+        return {
+          ok: false,
+          mintAddress: trimmedMint,
+          fetchedAt: errTime,
+          endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+          slot: null,
+          evidence: buildFailClosedMintEvidence(errTime, msg, "ERROR"),
+          token2022Extensions: null,
+          error: { code: "TIMEOUT", message: msg },
+        };
+      }
 
-    const hasMintAuthKey = Object.prototype.hasOwnProperty.call(
-      mintInfo,
-      "mintAuthority"
-    );
-    const hasFreezeAuthKey = Object.prototype.hasOwnProperty.call(
-      mintInfo,
-      "freezeAuthority"
-    );
-
-    const evidence: SolanaMintOnchainEvidence = {
-      tokenProgram:
-        owner !== null
-          ? okEvidence({
-              id: "rpc.mint.token_program",
-              label: "Solana Token Program",
-              value: tokenProgram,
-              source: "SOLANA_RPC",
-              endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-              rawPath: "result.value.owner",
-              fetchedAt: responseTime,
-            })
-          : unavailableEvidence({
-              id: "rpc.mint.token_program",
-              label: "Solana Token Program",
-              source: "SOLANA_RPC",
-              endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-              rawPath: "result.value.owner",
-              fetchedAt: responseTime,
-            }),
-      decimals:
-        decimalsVal !== null
-          ? okEvidence({
-              id: "rpc.mint.decimals",
-              label: "Mint Decimals",
-              value: decimalsVal,
-              source: "SOLANA_RPC",
-              endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-              rawPath: "result.value.data.parsed.info.decimals",
-              fetchedAt: responseTime,
-            })
-          : unavailableEvidence({
-              id: "rpc.mint.decimals",
-              label: "Mint Decimals",
-              source: "SOLANA_RPC",
-              endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-              rawPath: "result.value.data.parsed.info.decimals",
-              fetchedAt: responseTime,
-            }),
-      supplyRaw:
-        supplyRawVal !== null
-          ? okEvidence({
-              id: "rpc.mint.supply_raw",
-              label: "Mint Raw Supply",
-              value: supplyRawVal,
-              source: "SOLANA_RPC",
-              endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-              rawPath: "result.value.data.parsed.info.supply",
-              fetchedAt: responseTime,
-            })
-          : unavailableEvidence({
-              id: "rpc.mint.supply_raw",
-              label: "Mint Raw Supply",
-              source: "SOLANA_RPC",
-              endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-              rawPath: "result.value.data.parsed.info.supply",
-              fetchedAt: responseTime,
-            }),
-      mintAuthority: parseAuthorityField(
-        "rpc.mint.mint_authority",
-        "On-Chain Mint Authority",
-        "result.value.data.parsed.info.mintAuthority",
-        responseTime,
-        hasMintAuthKey,
-        mintInfo.mintAuthority
-      ),
-      freezeAuthority: parseAuthorityField(
-        "rpc.mint.freeze_authority",
-        "On-Chain Freeze Authority",
-        "result.value.data.parsed.info.freezeAuthority",
-        responseTime,
-        hasFreezeAuthKey,
-        mintInfo.freezeAuthority
-      ),
-    };
-
-    const token2022Extensions =
-      tokenProgram === "TOKEN_2022"
-        ? parseToken2022Extensions(mintInfo.extensions ?? [], responseTime)
-        : null;
-
-    return {
-      ok: true,
-      mintAddress: trimmedMint,
-      fetchedAt: responseTime,
-      endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-      slot,
-      evidence,
-      token2022Extensions,
-    };
-  } catch (err: unknown) {
-    const errTime = new Date().toISOString();
-    if (err instanceof Error && err.name === "AbortError") {
-      const msg = `Solana RPC request timed out after ${timeoutMs}ms.`;
+      const msg =
+        err instanceof Error ? err.message : "Unknown Solana RPC fetch failure.";
       return {
         ok: false,
         mintAddress: trimmedMint,
@@ -679,23 +711,23 @@ export async function fetchSolanaMintOnchain(
         slot: null,
         evidence: buildFailClosedMintEvidence(errTime, msg, "ERROR"),
         token2022Extensions: null,
-        error: { code: "TIMEOUT", message: msg },
+        error: { code: "RPC_ERROR", message: msg },
       };
+    } finally {
+      clearTimeout(timer);
     }
-
-    const msg =
-      err instanceof Error ? err.message : "Unknown Solana RPC fetch failure.";
-    return {
-      ok: false,
-      mintAddress: trimmedMint,
-      fetchedAt: errTime,
-      endpoint: SOLANA_RPC_ENDPOINT_LABEL,
-      slot: null,
-      evidence: buildFailClosedMintEvidence(errTime, msg, "ERROR"),
-      token2022Extensions: null,
-      error: { code: "RPC_ERROR", message: msg },
-    };
-  } finally {
-    clearTimeout(timer);
   }
+
+  const fallbackTime = new Date().toISOString();
+  const fallbackMsg = "Solana RPC request failed after retry.";
+  return {
+    ok: false,
+    mintAddress: trimmedMint,
+    fetchedAt: fallbackTime,
+    endpoint: SOLANA_RPC_ENDPOINT_LABEL,
+    slot: null,
+    evidence: buildFailClosedMintEvidence(fallbackTime, fallbackMsg, "ERROR"),
+    token2022Extensions: null,
+    error: { code: "RPC_ERROR", message: fallbackMsg },
+  };
 }
