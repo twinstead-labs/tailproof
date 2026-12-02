@@ -100,6 +100,37 @@ function formatUsd(val: unknown): string {
     : `$${val.toLocaleString("en-US", { maximumFractionDigits: 2 })}`;
 }
 
+export function summarizeMissingByPillar(missingIds: string[]): string {
+  if (missingIds.length === 0) {
+    return "All audited evidence fields returned valid data.";
+  }
+
+  let cgCount = 0;
+  let rpcCount = 0;
+  let jupCount = 0;
+  let computedCount = 0;
+
+  for (const id of missingIds) {
+    if (id.startsWith("cg.")) {
+      cgCount += 1;
+    } else if (id.startsWith("rpc.")) {
+      rpcCount += 1;
+    } else if (id.startsWith("jup.")) {
+      jupCount += 1;
+    } else {
+      computedCount += 1;
+    }
+  }
+
+  const parts: string[] = [];
+  if (cgCount > 0) parts.push(`CoinGecko (${cgCount})`);
+  if (rpcCount > 0) parts.push(`Solana RPC (${rpcCount})`);
+  if (jupCount > 0) parts.push(`Jupiter Execution Guard (${jupCount})`);
+  if (computedCount > 0) parts.push(`Computed Ratios (${computedCount})`);
+
+  return `${missingIds.length} field(s) unavailable across ${parts.join(", ")}.`;
+}
+
 /**
  * Deterministic, fail-closed Markdown memo builder used when GEMINI_API_KEY
  * is absent or the LLM stream errors/times out. Every cited `[[evidence_id]]`
@@ -136,12 +167,17 @@ export function buildDeterministicFallbackMemo(
         ? `${String(symbolField.value)} [[${symbolField.id}]]`
         : `\`${packet.tokenAddress}\``;
 
+  const scorePhrase =
+    packet.riskScore === null
+      ? "a computed risk score that is **UNAVAILABLE**"
+      : `a computed risk score of **${packet.riskScore}/100**`;
+
   // 1. Verdict Summary
   const summaryParts: string[] = [
-    `TailProof evaluated ${tokenLabel} and issued a deterministic **${packet.verdict}** verdict with a computed risk score of **${packet.riskScore}/100**.`,
+    `TailProof evaluated ${tokenLabel} and issued a deterministic **${packet.verdict}** verdict with ${scorePhrase}.`,
   ];
 
-  if (priceField || fdvField || liqToFdvField) {
+  if (priceField || fdvField || totalReserveField || primaryLiqField || liqToFdvField) {
     const marketBits: string[] = [];
     if (priceField) {
       marketBits.push(
@@ -150,6 +186,15 @@ export function buildDeterministicFallbackMemo(
     }
     if (fdvField) {
       marketBits.push(`FDV ${formatUsd(fdvField.value)} [[${fdvField.id}]]`);
+    }
+    if (totalReserveField) {
+      marketBits.push(
+        `total pool liquidity ${formatUsd(totalReserveField.value)} [[${totalReserveField.id}]]`
+      );
+    } else if (primaryLiqField) {
+      marketBits.push(
+        `primary pool liquidity ${formatUsd(primaryLiqField.value)} [[${primaryLiqField.id}]]`
+      );
     }
     if (liqToFdvField) {
       marketBits.push(
@@ -300,11 +345,8 @@ export function buildDeterministicFallbackMemo(
   // 4. Data Gaps & Fail-Closed Notice
   const gapSectionLines: string[] = [];
   if (packet.missingEvidenceIds.length > 0) {
-    const missingList = packet.missingEvidenceIds
-      .map((id) => `\`${id}\``)
-      .join(", ");
     gapSectionLines.push(
-      `- Unavailable or unverified evidence fields (${packet.missingEvidenceIds.length}): ${missingList}. These fields were treated fail-closed as \`UNAVAILABLE\` and never defaulted to zero.`
+      `- ${summarizeMissingByPillar(packet.missingEvidenceIds)} Missing metrics were treated fail-closed as \`UNAVAILABLE\` and never defaulted to zero.`
     );
   } else {
     gapSectionLines.push(

@@ -229,11 +229,34 @@ describe("TailProof Deterministic Citation Guard", () => {
     assert.deepEqual(report.invalidIds, []);
     assert.ok(report.citedIds.includes("cg.token.price_usd"));
     assert.ok(report.citedIds.includes("cg.token.total_reserve_in_usd"));
-    assert.match(memo, /`cg\.token\.fdv_usd`/);
+    assert.match(memo, /CoinGecko \(/);
     assert.match(memo, /UNAVAILABLE/);
     assert.match(memo, /### Verdict Summary/);
     assert.match(memo, /### Key Risk Drivers/);
     assert.match(memo, /### Execution & On-Chain Reality/);
     assert.match(memo, /### Data Gaps & Fail-Closed Notice/);
+  });
+
+  it("4. buildDeterministicFallbackMemo states risk score is UNAVAILABLE (never 0/100) for INSUFFICIENT_DATA", () => {
+    const packet = evaluateTokenRisk({
+      tokenAddress: TEST_MINT,
+      evaluatedAt: TEST_TS,
+      tokenInfo: null,
+      tokenPools: null,
+      topHolders: null,
+      ohlcv: null,
+      recentTrades: null,
+      onchain: null,
+      executionGuard: null,
+    });
+
+    const memo = buildDeterministicFallbackMemo(packet);
+    const report = verifyMemoCitations(memo, packet.evidenceMap);
+
+    assert.equal(packet.riskScore, null);
+    assert.deepEqual(report.invalidIds, []);
+    assert.match(memo, /UNAVAILABLE/);
+    assert.doesNotMatch(memo, /0\/100/);
+    assert.match(memo, /Computed Ratios \(2\)/);
   });
 });

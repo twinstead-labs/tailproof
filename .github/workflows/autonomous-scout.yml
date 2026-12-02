@@ -1,0 +1,75 @@
+name: TailProof Autonomous Scout (24/7)
+
+on:
+  schedule:
+    # Run every 30 minutes (~1,440 CoinGecko calls/day) for timely T+1h & T+4h self-audits
+    - cron: "*/30 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tailproof-autonomous-scout
+  cancel-in-progress: false
+
+jobs:
+  scout-and-audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+
+    steps:
+      - name: Validate required repository secrets
+        env:
+          TAILPROOF_APP_URL: ${{ secrets.TAILPROOF_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          if [ -z "$TAILPROOF_APP_URL" ] || [ -z "$CRON_SECRET" ]; then
+            echo "::error::Missing required GitHub Actions secrets: TAILPROOF_APP_URL and CRON_SECRET must both be set under Settings -> Secrets and variables -> Actions."
+            exit 1
+          fi
+
+      - name: Trigger autonomous scout & self-audit cycle
+        env:
+          TAILPROOF_APP_URL: ${{ secrets.TAILPROOF_APP_URL }}
+          CRON_SECRET: ${{ secrets.CRON_SECRET }}
+        run: |
+          set -euo pipefail
+          APP_URL="${TAILPROOF_APP_URL%/}"
+          RESP_FILE="$(mktemp)"
+          trap 'rm -f "$RESP_FILE"' EXIT
+
+          curl -sS \
+            --max-time 55 \
+            --fail-with-body \
+            -X POST "${APP_URL}/api/cron/scout" \
+            -H "Authorization: Bearer ${CRON_SECRET}" \
+            -H "Content-Type: application/json" \
+            -o "$RESP_FILE"
+
+          node -e '
+            const fs = require("node:fs");
+            const raw = fs.readFileSync(process.argv[1], "utf8");
+            const data = JSON.parse(raw);
+            const run = data.run ?? {};
+            const stats = data.stats ?? {};
+            const lines = [
+              "### TailProof Autonomous Scout Receipt",
+              "",
+              `- **Run Status:** \`${run.status ?? "unknown"}\``,
+              `- **Storage Mode:** \`${data.storageMode ?? "unknown"}\``,
+              `- **Candidates Scanned:** ${run.candidatesFound ?? 0}`,
+              `- **New T+0 Calls Recorded:** ${run.recordedCalls ?? 0}`,
+              `- **T+1h Self-Audits Updated:** ${run.audited1hCount ?? 0}`,
+              `- **T+4h Self-Audits Updated:** ${run.audited4hCount ?? 0}`,
+              `- **Total Ledger Calls:** ${stats.totalCalls ?? 0}`,
+              `- **Run Duration:** ${run.durationMs ?? 0}ms`,
+              "",
+              "_Powered by CoinGecko API — Risk scores and verdicts are computed by TailProof._",
+            ];
+            const summaryPath = process.env.GITHUB_STEP_SUMMARY;
+            if (summaryPath) {
+              fs.appendFileSync(summaryPath, lines.join("\n") + "\n");
+            }
+            console.log(lines.join("\n"));
+          ' "$RESP_FILE"

@@ -1,3 +1,4 @@
+import { timingSafeEqual } from "node:crypto";
 import { NextRequest, NextResponse } from "next/server";
 import {
   TAILPROOF_ATTRIBUTION,
@@ -5,12 +6,24 @@ import {
 } from "@/lib/engine/risk-engine";
 import { runAutonomousScoutCycle } from "@/lib/engine/scout-engine";
 
+export const maxDuration = 60;
+
+function safeEqualStrings(a: string, b: string): boolean {
+  const bufA = Buffer.from(a, "utf8");
+  const bufB = Buffer.from(b, "utf8");
+  if (bufA.length !== bufB.length) {
+    return false;
+  }
+  return timingSafeEqual(bufA, bufB);
+}
+
 function authorizeCronRequest(request: NextRequest): NextResponse | null {
   const secret = process.env.CRON_SECRET?.trim();
 
   if (secret) {
-    const authHeader = request.headers.get("authorization")?.trim();
-    if (authHeader !== `Bearer ${secret}`) {
+    const authHeader = request.headers.get("authorization")?.trim() ?? "";
+    const expected = `Bearer ${secret}`;
+    if (!safeEqualStrings(authHeader, expected)) {
       return NextResponse.json(
         {
           ok: false,

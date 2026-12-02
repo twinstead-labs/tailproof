@@ -13,6 +13,7 @@ import {
 import {
   CoinGeckoError,
   type SolanaPoolOhlcvResult,
+  fetchCachedWsolPriceUsd,
   fetchSolanaPoolOhlcv,
   fetchSolanaRecentTrades,
   fetchSolanaTokenInfo,
@@ -22,7 +23,6 @@ import {
 import {
   DEFAULT_SOL_AMOUNT,
   type JupiterRoundTripResult,
-  WSOL_MINT,
   enrichJupiterRoundTripWithSpread,
   simulateJupiterRoundTrip,
 } from "@/lib/clients/jupiter";
@@ -91,16 +91,20 @@ export type AgentStreamEvent =
       model: string;
       llmFallbackReason?: string;
       citationReport: CitationReport;
+      dataLatencyMs: number;
+      llmLatencyMs: number;
       totalLatencyMs: number;
     };
 
 export interface TailProofAgentJsonResult {
   address: string;
   verdict: TokenAuditPacket["verdict"];
-  riskScore: number;
+  riskScore: number | null;
   memoMode: MemoMode;
   model: string;
   llmFallbackReason?: string;
+  dataLatencyMs: number;
+  llmLatencyMs: number;
   totalLatencyMs: number;
   toolTrace: AgentToolTraceEntry[];
   memo: string;
@@ -114,16 +118,16 @@ const SYSTEM_PROMPT = `You are TailProof, an institutional-grade Solana Long-Tai
 You are given a compact, locked deterministic JSON audit summary computed from CoinGecko Analyst API, Solana JSON-RPC, and Jupiter Quote API.
 
 STRICT NON-NEGOTIABLE RULES:
-1. NEVER alter, override, or contradict the locked "verdict" or "riskScore".
+1. NEVER alter, override, or contradict the locked "verdict" or "riskScore". If "riskScore" is null (INSUFFICIENT_DATA), state explicitly that the risk score is UNAVAILABLE — NEVER write "0/100".
 2. NEVER invent, estimate, or extrapolate any number, percentage, price, liquidity, or authority status not explicitly present in the "evidence" array.
 3. For EVERY factual metric or value you mention, cite its exact inline evidence ID in double brackets immediately after the figure, e.g. [[cg.token.price_usd]] or [[jup.computed.round_trip_loss_pct]].
-4. ONLY use double-bracket [[...]] citations for IDs present in "evidence". NEVER put IDs from "missingEvidenceIds" inside [[...]] brackets; mention missing fields in plain backticks (e.g. \`cg.token.fdv_usd\`) and explicitly state they are UNAVAILABLE.
+4. STRICT CITATION SYNTAX: Use double brackets [[evidence_id]] ONLY for IDs present in the "evidence" array (status OK). NEVER wrap IDs from "missingEvidenceIds" in [[...]] — refer to unavailable metrics cleanly in plain prose or inline backticks and explicitly state they are UNAVAILABLE.
 5. Format numbers cleanly for human readability (e.g., 2 decimal places for percentages and USD amounts >= $1, 4-6 significant digits for sub-$1 prices/SOL amounts) instead of raw 16-digit floats, and keep all 4 sections concise so the entire memo completes cleanly.
 6. Keep your tone objective, concise, and quantitative.
 
 REQUIRED OUTPUT STRUCTURE (exact 4 Markdown headings):
 ### Verdict Summary
-(2-3 sentences explaining why TailProof issued PASS / WARN / BLOCK / INSUFFICIENT_DATA, citing key evidence IDs.)
+(2-3 sentences explaining why TailProof issued PASS / WARN / BLOCK / INSUFFICIENT_DATA, citing key evidence IDs. If riskScore is null, state it is UNAVAILABLE.)
 
 ### Key Risk Drivers
 (Bullet list citing exact [[evidence_id]]s and explaining triggered risk flags, or confirming no risk flags triggered.)
@@ -132,7 +136,7 @@ REQUIRED OUTPUT STRUCTURE (exact 4 Markdown headings):
 (Summarize Jupiter round-trip return/loss, CoinGecko vs Jupiter spread if available, and Solana Mint/Freeze authorities + Token-2022 extensions.)
 
 ### Data Gaps & Fail-Closed Notice
-(Explicitly list any unavailable fields from missingEvidenceIds, or confirm full pillar coverage, and end with: "Risk scores, flags, and PASS/WARN/BLOCK verdicts are computed by TailProof — not CoinGecko fields.")`;
+(Summarize unavailable evidence concisely grouped by pillar — e.g., CoinGecko, Solana RPC, Jupiter Execution Guard, Computed Ratios — instead of listing dozens of raw variable IDs, or confirm full pillar coverage, and end with: "Risk scores, flags, and PASS/WARN/BLOCK verdicts are computed by TailProof — not CoinGecko fields.")`;
 
 function extractError(source: string, reason: unknown): SourceErrorEntry {
   if (reason instanceof CoinGeckoError) {
@@ -307,11 +311,11 @@ export async function runTailProofAgentStream(
   );
 
   const cgTask = (async () => {
-    const [infoRes, poolsRes, wsolRes, holdersRes, tradesRes] =
+    const [infoRes, poolsRes, wsolPriceRes, holdersRes, tradesRes] =
       await Promise.allSettled([
         fetchSolanaTokenInfo(trimmedMint),
         fetchSolanaTokenWithPools(trimmedMint),
-        fetchSolanaTokenWithPools(WSOL_MINT),
+        fetchCachedWsolPriceUsd(),
         fetchSolanaTopHolders(trimmedMint),
         fetchSolanaRecentTrades(trimmedMint),
       ]);
@@ -326,9 +330,12 @@ export async function runTailProofAgentStream(
       sourceErrors.push(extractError("COINGECKO_TOKEN_POOLS", poolsRes.reason));
     }
 
-    const wsolPools = wsolRes.status === "fulfilled" ? wsolRes.value : null;
-    if (wsolRes.status === "rejected") {
-      sourceErrors.push(extractError("COINGECKO_WSOL_POOLS", wsolRes.reason));
+    const cgSolPriceUsd =
+      wsolPriceRes.status === "fulfilled" ? wsolPriceRes.value : null;
+    if (wsolPriceRes.status === "rejected") {
+      sourceErrors.push(
+        extractError("COINGECKO_WSOL_POOLS", wsolPriceRes.reason)
+      );
     }
 
     const topHolders =
@@ -388,7 +395,7 @@ export async function runTailProofAgentStream(
     return {
       tokenInfo,
       tokenPools,
-      wsolPools,
+      cgSolPriceUsd,
       topHolders,
       recentTrades,
       ohlcv,
@@ -477,7 +484,7 @@ export async function runTailProofAgentStream(
     ? enrichJupiterRoundTripWithSpread(rawJupiter, {
         tokenDecimals: onchain?.evidence.decimals.value ?? null,
         cgTokenPriceUsd: cgData.tokenPools?.evidence.priceUsd.value ?? null,
-        cgSolPriceUsd: cgData.wsolPools?.evidence.priceUsd.value ?? null,
+        cgSolPriceUsd: cgData.cgSolPriceUsd,
       })
     : null;
 
@@ -493,20 +500,22 @@ export async function runTailProofAgentStream(
     sourceErrors,
   });
 
+  const dataLatencyMs = Date.now() - pipelineStartedAt;
   const auditPacket: TokenAuditPacket = {
     ...basePacket,
-    latencyMs: Date.now() - pipelineStartedAt,
+    latencyMs: dataLatencyMs,
   };
 
   await emitFinish(
     riskHandle,
     auditPacket.verdict === "INSUFFICIENT_DATA" ? "degraded" : "ok",
-    `Verdict: ${auditPacket.verdict} | Score: ${auditPacket.riskScore}/100 | Flags: ${auditPacket.riskFlags.length}`
+    `Verdict: ${auditPacket.verdict} | Score: ${auditPacket.riskScore === null ? "UNAVAILABLE" : `${auditPacket.riskScore}/100`} | Flags: ${auditPacket.riskFlags.length}`
   );
 
   await emit({ type: "audit_packet", packet: auditPacket });
 
   // --- Wave 3: LLM Risk Memo Synthesis (Gemini via Vercel AI SDK) ---
+  const llmStartedAt = Date.now();
   const modelId = process.env.GEMINI_MODEL?.trim() || DEFAULT_GEMINI_MODEL;
   const geminiApiKey = process.env.GEMINI_API_KEY?.trim();
 
@@ -620,6 +629,7 @@ export async function runTailProofAgentStream(
   }
 
   const citationReport = verifyMemoCitations(memo, auditPacket.evidenceMap);
+  const llmLatencyMs = Date.now() - llmStartedAt;
   const totalLatencyMs = Date.now() - pipelineStartedAt;
   const resolvedModel =
     memoMode === "gemini_grounded" ? modelId : "deterministic-fallback";
@@ -631,6 +641,8 @@ export async function runTailProofAgentStream(
     model: resolvedModel,
     ...(llmFallbackReason ? { llmFallbackReason } : {}),
     citationReport,
+    dataLatencyMs,
+    llmLatencyMs,
     totalLatencyMs,
   });
 
@@ -641,6 +653,8 @@ export async function runTailProofAgentStream(
     memoMode,
     model: resolvedModel,
     ...(llmFallbackReason ? { llmFallbackReason } : {}),
+    dataLatencyMs,
+    llmLatencyMs,
     totalLatencyMs,
     toolTrace,
     memo,

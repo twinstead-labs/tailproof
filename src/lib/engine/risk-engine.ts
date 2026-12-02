@@ -48,7 +48,9 @@ export interface TokenAuditPacket {
   evaluatedAt: string;
   latencyMs: number | null;
   verdict: Verdict;
-  riskScore: number;
+  riskScore: number | null;
+  isCriticalOverride: boolean;
+  issuerControlledContext: boolean;
   riskFlags: RiskFlag[];
   computedMetrics: ComputedMetrics;
   missingEvidenceIds: string[];
@@ -570,12 +572,62 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
         "Both Solana on-chain mint verification and CoinGecko market data are unavailable. Failing closed with INSUFFICIENT_DATA.",
       evidenceIds: missingEvidenceIds,
     });
+  } else {
+    const onchainFailed = onchain?.ok !== true;
+    const jupFailed =
+      executionGuard?.ok !== true &&
+      executionGuard?.error?.code !== "WSOL_SELF_SWAP" &&
+      executionGuard?.sellRouteBlocked.value !== true;
+
+    if (onchainFailed || jupFailed) {
+      const failedPillars: string[] = [];
+      const partialEvidenceIds: string[] = [];
+
+      if (onchainFailed) {
+        failedPillars.push("Solana on-chain RPC");
+        for (const id of [
+          "rpc.mint.token_program",
+          "rpc.mint.mint_authority",
+          "rpc.mint.freeze_authority",
+        ]) {
+          if (evidenceMap[id]) {
+            partialEvidenceIds.push(id);
+          }
+        }
+      }
+
+      if (jupFailed) {
+        failedPillars.push("Jupiter round-trip execution");
+        for (const id of [
+          "jup.computed.round_trip_loss_pct",
+          "jup.computed.sell_route_blocked",
+        ]) {
+          if (evidenceMap[id]) {
+            partialEvidenceIds.push(id);
+          }
+        }
+      }
+
+      rawScore += 20;
+      riskFlags.push({
+        code: "PARTIAL_VERIFICATION",
+        severity: "WARN",
+        title: "Partial Verification Coverage",
+        detail: `${failedPillars.join(" and ")} verification failed or was unavailable. TailProof caps the verdict at WARN (cannot issue PASS) without full security verification.`,
+        evidenceIds: partialEvidenceIds,
+      });
+    }
   }
 
-  // 5. Score & Verdict (100% Deterministic)
-  const riskScore = Math.max(0, Math.min(100, rawScore));
+  // 5. Score & Verdict (100% Deterministic, Fail-Closed)
+  const riskScore: number | null = insufficientData
+    ? null
+    : Math.max(0, Math.min(100, rawScore));
   const hasCriticalFlag = riskFlags.some((f) => f.severity === "CRITICAL");
   const hasWarnFlag = riskFlags.some((f) => f.severity === "WARN");
+  const hasPartialVerification = riskFlags.some(
+    (f) => f.code === "PARTIAL_VERIFICATION"
+  );
 
   let verdict: Verdict;
   if (insufficientData) {
@@ -588,14 +640,39 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
       effectiveLiquidityUsd !== null &&
       effectiveLiquidityUsd < 1_000_000) ||
     hasCriticalFlag ||
-    riskScore >= 65
+    (riskScore !== null && riskScore >= 65)
   ) {
     verdict = "BLOCK";
-  } else if (riskScore >= 20 || hasWarnFlag) {
+  } else if (
+    hasPartialVerification ||
+    (riskScore !== null && riskScore >= 20) ||
+    hasWarnFlag
+  ) {
     verdict = "WARN";
   } else {
     verdict = "PASS";
   }
+
+  const isCriticalOverride =
+    verdict === "BLOCK" && riskScore !== null && riskScore < 65;
+
+  const tokenProgram =
+    onchain?.evidence.tokenProgram.status === "OK"
+      ? onchain.evidence.tokenProgram.value
+      : null;
+  const permanentDelegateActive =
+    ext?.permanentDelegate.status === "OK" &&
+    ext.permanentDelegate.value?.active === true;
+  const gtScoreVal =
+    gtScoreField?.status === "OK" ? gtScoreField.value : null;
+
+  const issuerControlledContext =
+    tokenProgram === "TOKEN_2022" &&
+    permanentDelegateActive &&
+    effectiveLiquidityUsd !== null &&
+    effectiveLiquidityUsd >= 1_000_000 &&
+    gtScoreVal !== null &&
+    gtScoreVal >= 70;
 
   return {
     tokenAddress: input.tokenAddress,
@@ -603,6 +680,8 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
     latencyMs: null,
     verdict,
     riskScore,
+    isCriticalOverride,
+    issuerControlledContext,
     riskFlags,
     computedMetrics: {
       liquidityToFdvPct,

@@ -11,11 +11,40 @@ import {
   TAILPROOF_ATTRIBUTION,
   TAILPROOF_DISCLAIMER,
 } from "@/lib/engine/risk-engine";
+import { checkAnalyzeRateLimit } from "@/lib/storage/rate-limit";
 import { parseFiniteNumber } from "@/lib/types/evidence";
+
+export const maxDuration = 60;
 
 const DEFAULT_SOLANA_TOKEN = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const MIN_SOL_AMOUNT = 0.1;
 const MAX_SOL_AMOUNT = 10;
+
+async function enforceRateLimit(
+  request: NextRequest
+): Promise<NextResponse | null> {
+  const rl = await checkAnalyzeRateLimit(request);
+  if (!rl.allowed) {
+    return NextResponse.json(
+      {
+        error: {
+          code: "RATE_LIMITED",
+          message: `Rate limit exceeded (max ${rl.limit} audit requests per 10 minutes). Please retry in ${rl.retryAfterSeconds}s.`,
+        },
+        attribution: TAILPROOF_ATTRIBUTION,
+        disclaimer: TAILPROOF_DISCLAIMER,
+      },
+      {
+        status: 429,
+        headers: {
+          "Cache-Control": "no-store",
+          "Retry-After": String(rl.retryAfterSeconds),
+        },
+      }
+    );
+  }
+  return null;
+}
 
 const AnalyzeBodySchema = z.object({
   address: z
@@ -36,6 +65,11 @@ function clampSolAmount(amount: number | undefined): number {
 }
 
 export async function POST(request: NextRequest) {
+  const limited = await enforceRateLimit(request);
+  if (limited) {
+    return limited;
+  }
+
   let rawBody: unknown;
   try {
     rawBody = await request.json();
@@ -109,6 +143,11 @@ export async function POST(request: NextRequest) {
 }
 
 export async function GET(request: NextRequest) {
+  const limited = await enforceRateLimit(request);
+  if (limited) {
+    return limited;
+  }
+
   const rawAddress = request.nextUrl.searchParams.get("address");
   const address = rawAddress ? rawAddress.trim() : DEFAULT_SOLANA_TOKEN;
 

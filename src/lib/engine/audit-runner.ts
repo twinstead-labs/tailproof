@@ -3,6 +3,7 @@ import "server-only";
 import {
   CoinGeckoError,
   type SolanaPoolOhlcvResult,
+  fetchCachedWsolPriceUsd,
   fetchSolanaPoolOhlcv,
   fetchSolanaRecentTrades,
   fetchSolanaTokenInfo,
@@ -10,7 +11,6 @@ import {
   fetchSolanaTopHolders,
 } from "@/lib/clients/coingecko";
 import {
-  WSOL_MINT,
   enrichJupiterRoundTripWithSpread,
   simulateJupiterRoundTrip,
 } from "@/lib/clients/jupiter";
@@ -60,7 +60,7 @@ export async function runDeterministicAudit(
   const [
     tokenInfoRes,
     tokenPoolsRes,
-    wsolPoolsRes,
+    wsolPriceRes,
     topHoldersRes,
     recentTradesRes,
     onchainRes,
@@ -68,7 +68,7 @@ export async function runDeterministicAudit(
   ] = await Promise.allSettled([
     fetchSolanaTokenInfo(trimmedMint),
     fetchSolanaTokenWithPools(trimmedMint),
-    fetchSolanaTokenWithPools(WSOL_MINT),
+    fetchCachedWsolPriceUsd(),
     fetchSolanaTopHolders(trimmedMint),
     fetchSolanaRecentTrades(trimmedMint),
     fetchSolanaMintOnchain(trimmedMint),
@@ -91,11 +91,11 @@ export async function runDeterministicAudit(
     );
   }
 
-  const wsolPools =
-    wsolPoolsRes.status === "fulfilled" ? wsolPoolsRes.value : null;
-  if (wsolPoolsRes.status === "rejected") {
+  const cgSolPriceUsd =
+    wsolPriceRes.status === "fulfilled" ? wsolPriceRes.value : null;
+  if (wsolPriceRes.status === "rejected") {
     sourceErrors.push(
-      extractError("COINGECKO_WSOL_POOLS", wsolPoolsRes.reason)
+      extractError("COINGECKO_WSOL_POOLS", wsolPriceRes.reason)
     );
   }
 
@@ -143,7 +143,7 @@ export async function runDeterministicAudit(
     ? enrichJupiterRoundTripWithSpread(rawJupiter, {
         tokenDecimals: onchain?.evidence.decimals.value ?? null,
         cgTokenPriceUsd: tokenPools?.evidence.priceUsd.value ?? null,
-        cgSolPriceUsd: wsolPools?.evidence.priceUsd.value ?? null,
+        cgSolPriceUsd,
       })
     : null;
 

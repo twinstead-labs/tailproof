@@ -3,6 +3,7 @@ import { describe, it } from "node:test";
 import {
   classifyAuditReality,
   computeLedgerStats,
+  planAuditCheckpoints,
 } from "@/lib/engine/scout-metrics";
 import type { AuditLedgerEntry } from "@/lib/types/evidence";
 
@@ -205,5 +206,83 @@ describe("TailProof Self-Auditing Scout Metrics", () => {
     assert.equal(stats.passAudited, 1);
     assert.equal(stats.passHeldStable, 1);
     assert.equal(stats.pendingAuditsCount, 3);
+  });
+
+  it("7. classifyAuditReality returns DATA_UNAVAILABLE when initial baseline price and liquidity are both null", () => {
+    const result = classifyAuditReality({
+      initialPriceUsd: null,
+      initialLiquidityUsd: null,
+      currentPriceUsd: 1.25,
+      currentLiquidityUsd: 200_000,
+    });
+
+    assert.equal(result.realityStatus, "DATA_UNAVAILABLE");
+    assert.equal(result.priceChangePct, null);
+    assert.equal(result.liquidityChangePct, null);
+    assert.match(result.reason, /T\+0 baseline/);
+  });
+
+  it("8. planAuditCheckpoints expires >3h PENDING 1h windows without double-stamping T+4h onto check1h and prioritizes PENDING over retries", () => {
+    const nowMs = Date.parse("2026-12-02T15:00:00.000Z");
+
+    const agedOver4hPending1h = makeEntry({
+      id: "aged-4h",
+      verdict: "WARN",
+      createdAt: "2026-12-02T10:30:00.000Z", // 4.5h old (> 3h, inside 4h–12h)
+      check1h: {
+        checkedAt: null,
+        priceUsd: null,
+        liquidityUsd: null,
+        priceChangePct: null,
+        liquidityChangePct: null,
+        realityStatus: "PENDING",
+      },
+      check4h: {
+        checkedAt: null,
+        priceUsd: null,
+        liquidityUsd: null,
+        priceChangePct: null,
+        liquidityChangePct: null,
+        realityStatus: "PENDING",
+      },
+    });
+
+    const retry1hUnavailable = makeEntry({
+      id: "retry-1h",
+      verdict: "PASS",
+      createdAt: "2026-12-02T13:30:00.000Z", // 1.5h old
+      check1h: {
+        checkedAt: "2026-12-02T14:35:00.000Z",
+        priceUsd: null,
+        liquidityUsd: null,
+        priceChangePct: null,
+        liquidityChangePct: null,
+        realityStatus: "DATA_UNAVAILABLE",
+      },
+      check4h: {
+        checkedAt: null,
+        priceUsd: null,
+        liquidityUsd: null,
+        priceChangePct: null,
+        liquidityChangePct: null,
+        realityStatus: "PENDING",
+      },
+    });
+
+    const plan = planAuditCheckpoints(
+      [retry1hUnavailable, agedOver4hPending1h],
+      nowMs,
+      5
+    );
+
+    assert.deepEqual(plan.expired1hIndices, [1]);
+    assert.equal(plan.dueTargets.length, 2);
+    // PENDING target comes strictly before DATA_UNAVAILABLE retry
+    assert.equal(plan.dueTargets[0].entry.id, "aged-4h");
+    assert.equal(plan.dueTargets[0].due1h, false);
+    assert.equal(plan.dueTargets[0].due4h, true);
+    assert.equal(plan.dueTargets[1].entry.id, "retry-1h");
+    assert.equal(plan.dueTargets[1].due1h, true);
+    assert.equal(plan.dueTargets[1].due4h, false);
   });
 });

@@ -45,9 +45,13 @@ interface LedgerApiResponse {
   entries: AuditLedgerEntry[];
   recentRuns: ScoutRunRecord[];
   storageMode: StorageMode;
+  manualSweepAllowed?: boolean;
   attribution: string;
   disclaimer: string;
 }
+
+const GITHUB_ACTIONS_WORKFLOW_URL =
+  "https://github.com/twinstead-labs/tailproof/actions/workflows/autonomous-scout.yml";
 
 const JUDGE_SAMPLES = [
   {
@@ -338,6 +342,19 @@ export function DashboardClient() {
                 </span>
               </Link>
             ))}
+            {ledger?.entries[0] ? (
+              <Link
+                href={`/inspect?address=${encodeURIComponent(ledger.entries[0].tokenAddress)}`}
+                className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-200 transition-colors hover:border-emerald-400/50 hover:bg-emerald-500/20"
+              >
+                <span>
+                  Latest Scouted Long-Tail (
+                  {ledger.entries[0].symbol ??
+                    shortenAddress(ledger.entries[0].tokenAddress)}{" "}
+                  · {ledger.entries[0].verdict})
+                </span>
+              </Link>
+            ) : null}
           </div>
         </div>
       </section>
@@ -487,19 +504,39 @@ export function DashboardClient() {
               />
               <span>Refresh</span>
             </button>
-            <button
-              type="button"
-              onClick={() => void handleRunScoutSweep()}
-              disabled={sweeping}
-              className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
-            >
-              {sweeping ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Play className="h-3.5 w-3.5" />
-              )}
-              <span>{sweeping ? "Running Sweep..." : "Run Scout Sweep Now"}</span>
-            </button>
+            {ledger?.manualSweepAllowed === false ? (
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/80 px-2.5 py-1.5 font-mono text-[11px] text-zinc-300">
+                  <Clock className="h-3 w-3 text-emerald-400" />
+                  <span>Cron: Every 30m</span>
+                </span>
+                <a
+                  href={GITHUB_ACTIONS_WORKFLOW_URL}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
+                >
+                  <span>GitHub Actions</span>
+                  <ExternalLink className="h-3 w-3" />
+                </a>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => void handleRunScoutSweep()}
+                disabled={sweeping}
+                className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20 disabled:opacity-50"
+              >
+                {sweeping ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Play className="h-3.5 w-3.5" />
+                )}
+                <span>
+                  {sweeping ? "Running Sweep..." : "Run Scout Sweep Now"}
+                </span>
+              </button>
+            )}
           </div>
         </div>
 
@@ -642,7 +679,9 @@ export function DashboardClient() {
                           <div className="flex items-center gap-2">
                             <VerdictBadge verdict={entry.verdict} size="xs" />
                             <span className="font-mono text-xs font-semibold tabular-nums text-zinc-200">
-                              {entry.riskScore}/100
+                              {entry.riskScore === null
+                                ? "—/100"
+                                : `${entry.riskScore}/100`}
                             </span>
                           </div>
                           {visibleFlags.length > 0 ? (

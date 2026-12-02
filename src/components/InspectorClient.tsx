@@ -41,7 +41,11 @@ import {
   formatUsd,
   shortenAddress,
 } from "@/lib/format";
-import type { EvidenceField, RiskSeverity } from "@/lib/types/evidence";
+import type {
+  AuditLedgerEntry,
+  EvidenceField,
+  RiskSeverity,
+} from "@/lib/types/evidence";
 
 const DEFAULT_INSPECT_MINT = "JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN";
 const SIM_SIZES = [0.5, 1, 5] as const;
@@ -73,12 +77,12 @@ interface ToolTraceUiState {
 const INITIAL_TRACE: Record<AgentToolName, ToolTraceUiState> = {
   tool_coingecko_market: {
     tool: "tool_coingecko_market",
-    label: "CoinGecko Analyst Market",
+    label: "CoinGecko Analyst",
     state: "pending",
   },
   tool_solana_onchain: {
     tool: "tool_solana_onchain",
-    label: "Solana RPC On-Chain",
+    label: "Solana RPC (1x)",
     state: "pending",
   },
   tool_jupiter_roundtrip: {
@@ -88,7 +92,7 @@ const INITIAL_TRACE: Record<AgentToolName, ToolTraceUiState> = {
   },
   tool_risk_engine: {
     tool: "tool_risk_engine",
-    label: "Deterministic Risk Engine",
+    label: "Risk Engine",
     state: "pending",
   },
 };
@@ -103,6 +107,8 @@ interface AuditSessionState {
   model: string | null;
   llmFallbackReason?: string;
   citationReport: CitationReport | null;
+  dataLatencyMs: number | null;
+  llmLatencyMs: number | null;
   totalLatencyMs: number | null;
   streamError: string | null;
 }
@@ -122,6 +128,8 @@ function createFreshSession(key: string): AuditSessionState {
     memoMode: null,
     model: null,
     citationReport: null,
+    dataLatencyMs: null,
+    llmLatencyMs: null,
     totalLatencyMs: null,
     streamError: null,
   };
@@ -155,6 +163,24 @@ export function InspectorClient() {
   const [activeTab, setActiveTab] = useState<"holders" | "trades">("holders");
   const [gapsOpen, setGapsOpen] = useState(false);
   const [failedLogoUrl, setFailedLogoUrl] = useState<string | null>(null);
+  const [latestScouted, setLatestScouted] = useState<AuditLedgerEntry | null>(
+    null
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetch("/api/ledger", { cache: "no-store", signal: controller.signal })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data: { entries?: AuditLedgerEntry[] } | null) => {
+        if (!controller.signal.aborted && data?.entries?.[0]) {
+          setLatestScouted(data.entries[0]);
+        }
+      })
+      .catch(() => {
+        // Non-fatal optional quick-sample fetch
+      });
+    return () => controller.abort();
+  }, []);
 
   const auditKey = `${activeAddress}::${solAmount}::${reloadNonce}`;
   const [session, setSession] = useState<AuditSessionState>(() =>
@@ -236,8 +262,8 @@ export function InspectorClient() {
               trace: {
                 ...prev.trace,
                 [evt.tool]: {
+                  ...prev.trace[evt.tool],
                   tool: evt.tool,
-                  label: evt.label,
                   state: "running",
                 },
               },
@@ -275,6 +301,8 @@ export function InspectorClient() {
               model: evt.model,
               llmFallbackReason: evt.llmFallbackReason,
               citationReport: evt.citationReport,
+              dataLatencyMs: evt.dataLatencyMs,
+              llmLatencyMs: evt.llmLatencyMs,
               totalLatencyMs: evt.totalLatencyMs,
               isStreaming: false,
             }));
@@ -497,6 +525,24 @@ export function InspectorClient() {
                 </span>
               </button>
             ))}
+            {latestScouted ? (
+              <button
+                type="button"
+                onClick={() => selectAddress(latestScouted.tokenAddress)}
+                className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                  activeAddress === latestScouted.tokenAddress
+                    ? "border-emerald-500/50 bg-emerald-500/20 text-emerald-200"
+                    : "border-emerald-500/30 bg-emerald-500/10 text-emerald-200 hover:border-emerald-400/50 hover:bg-emerald-500/20"
+                }`}
+              >
+                <span>
+                  Latest Scouted Long-Tail (
+                  {latestScouted.symbol ??
+                    shortenAddress(latestScouted.tokenAddress)}{" "}
+                  · {latestScouted.verdict})
+                </span>
+              </button>
+            ) : null}
           </div>
         </div>
       </section>
@@ -508,9 +554,15 @@ export function InspectorClient() {
             <Activity className="h-3.5 w-3.5 text-emerald-400" />
             <span>Autonomous Agent Tool Trace</span>
           </div>
-          {activeSession.totalLatencyMs !== null ? (
+          {activeSession.dataLatencyMs !== null &&
+          activeSession.llmLatencyMs !== null ? (
             <span className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] tabular-nums text-zinc-300">
-              Total Latency: {activeSession.totalLatencyMs}ms
+              Data &amp; Risk: {(activeSession.dataLatencyMs / 1000).toFixed(2)}s
+              {" · "}AI Memo: {(activeSession.llmLatencyMs / 1000).toFixed(2)}s
+            </span>
+          ) : activeSession.totalLatencyMs !== null ? (
+            <span className="rounded border border-zinc-800 bg-zinc-900 px-2 py-0.5 font-mono text-[11px] tabular-nums text-zinc-300">
+              Total: {(activeSession.totalLatencyMs / 1000).toFixed(2)}s
             </span>
           ) : activeSession.isStreaming ? (
             <span className="font-mono text-[11px] text-emerald-400">
@@ -623,6 +675,11 @@ export function InspectorClient() {
                       </span>
                     ) : null}
                     <ProgramBadge program={tokenProgram} />
+                    {packet.issuerControlledContext ? (
+                      <span className="inline-flex shrink-0 items-center whitespace-nowrap rounded border border-indigo-500/40 bg-indigo-500/15 px-2 py-0.5 font-mono text-[10px] font-medium text-indigo-300">
+                        Issuer-Controlled Token-2022
+                      </span>
+                    ) : null}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-2">
@@ -658,13 +715,13 @@ export function InspectorClient() {
                   <VerdictBadge verdict={packet.verdict} size="sm" />
                 </div>
 
-                <div className="min-w-[150px] space-y-1.5">
+                <div className="min-w-[160px] space-y-1.5">
                   <div className="flex items-baseline justify-between gap-3">
                     <span className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
                       Risk Score
                     </span>
                     <span className="font-mono text-lg font-semibold tabular-nums text-white">
-                      {packet.riskScore}
+                      {packet.riskScore === null ? "—" : packet.riskScore}
                       <span className="text-xs font-normal text-zinc-500">
                         /100
                       </span>
@@ -673,17 +730,33 @@ export function InspectorClient() {
                   <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-800">
                     <div
                       className={`h-full transition-all ${
-                        packet.verdict === "BLOCK"
-                          ? "bg-rose-500"
-                          : packet.verdict === "WARN"
-                            ? "bg-amber-500"
-                            : packet.verdict === "PASS"
-                              ? "bg-emerald-500"
-                              : "bg-slate-500"
+                        packet.riskScore === null
+                          ? "bg-transparent"
+                          : packet.verdict === "BLOCK"
+                            ? "bg-rose-500"
+                            : packet.verdict === "WARN"
+                              ? "bg-amber-500"
+                              : packet.verdict === "PASS"
+                                ? "bg-emerald-500"
+                                : "bg-slate-500"
                       }`}
-                      style={{ width: `${Math.max(4, packet.riskScore)}%` }}
+                      style={{
+                        width:
+                          packet.riskScore === null
+                            ? "0%"
+                            : `${Math.max(4, packet.riskScore)}%`,
+                      }}
                     />
                   </div>
+                  {packet.riskScore === null ? (
+                    <div className="font-mono text-[10px] uppercase tracking-wide text-slate-400">
+                      UNAVAILABLE
+                    </div>
+                  ) : packet.isCriticalOverride ? (
+                    <div className="font-mono text-[10px] font-medium text-rose-400">
+                      Critical Flag Override
+                    </div>
+                  ) : null}
                 </div>
               </div>
             </div>
@@ -946,9 +1019,20 @@ export function InspectorClient() {
                         <ArrowRight className="h-2.5 w-2.5" />
                         <span>Sell</span>
                       </div>
-                      <span className="text-[11px] text-emerald-300">
-                        {jup?.leg1.ok ? "Quoted" : "Blocked"}
-                      </span>
+                      {jup?.sellRouteBlocked.status === "OK" &&
+                      jup.sellRouteBlocked.value === true ? (
+                        <span className="text-[11px] font-semibold text-rose-400">
+                          Blocked
+                        </span>
+                      ) : jup?.ok ? (
+                        <span className="text-[11px] text-emerald-300">
+                          Quoted
+                        </span>
+                      ) : (
+                        <span className="text-[11px] text-amber-300">
+                          No Route
+                        </span>
+                      )}
                     </div>
 
                     <button
@@ -1009,7 +1093,7 @@ export function InspectorClient() {
                         field: jup?.leg1.priceImpactPct,
                         val:
                           jup?.leg1.priceImpactPct.status === "OK"
-                            ? `${formatPct(jup.leg1.priceImpactPct.value)} · ${jup.leg1.routeCount.value ?? "?"}h`
+                            ? `${formatPct(jup.leg1.priceImpactPct.value)} · ${jup.leg1.routeCount.value ?? "?"} ${jup.leg1.routeCount.value === 1 ? "hop" : "hops"}`
                             : "UNAVAILABLE",
                       },
                       {
@@ -1017,7 +1101,7 @@ export function InspectorClient() {
                         field: jup?.leg2?.priceImpactPct,
                         val:
                           jup?.leg2?.priceImpactPct.status === "OK"
-                            ? `${formatPct(jup.leg2.priceImpactPct.value)} · ${jup.leg2.routeCount.value ?? "?"}h`
+                            ? `${formatPct(jup.leg2.priceImpactPct.value)} · ${jup.leg2.routeCount.value ?? "?"} ${jup.leg2.routeCount.value === 1 ? "hop" : "hops"}`
                             : "UNAVAILABLE",
                       },
                     ].map((item) => (

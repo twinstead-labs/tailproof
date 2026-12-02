@@ -1667,3 +1667,49 @@ export async function fetchSolanaSimpleTokenPrices(
 
   return result;
 }
+
+const WSOL_CACHE_TTL_MS = 60_000;
+
+interface CachedWsolPrice {
+  priceUsd: number;
+  fetchedAtMs: number;
+}
+
+const globalForWsolCache = globalThis as typeof globalThis & {
+  __tailproofWsolPriceCache?: CachedWsolPrice | null;
+};
+
+/**
+ * Returns cached Wrapped SOL USD spot price for up to 60 seconds to save
+ * CoinGecko Analyst API quota across concurrent token audits.
+ * Never caches null or upstream errors (fail-closed).
+ */
+export async function fetchCachedWsolPriceUsd(
+  timeoutMs?: number
+): Promise<number | null> {
+  const nowMs = Date.now();
+  const cached = globalForWsolCache.__tailproofWsolPriceCache;
+  if (
+    cached &&
+    Number.isFinite(cached.priceUsd) &&
+    cached.priceUsd > 0 &&
+    nowMs - cached.fetchedAtMs < WSOL_CACHE_TTL_MS
+  ) {
+    return cached.priceUsd;
+  }
+
+  const res = await fetchSolanaTokenWithPools(WRAPPED_SOL_ADDRESS, {
+    timeoutMs,
+  });
+  const priceUsd =
+    res.evidence.priceUsd.status === "OK" ? res.evidence.priceUsd.value : null;
+
+  if (priceUsd !== null && Number.isFinite(priceUsd) && priceUsd > 0) {
+    globalForWsolCache.__tailproofWsolPriceCache = {
+      priceUsd,
+      fetchedAtMs: Date.now(),
+    };
+  }
+
+  return priceUsd;
+}

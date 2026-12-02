@@ -558,7 +558,7 @@ describe("TailProof Deterministic Risk Engine", () => {
     });
 
     assert.equal(packet.verdict, "BLOCK");
-    assert.ok(packet.riskScore >= 60);
+    assert.ok(packet.riskScore !== null && packet.riskScore >= 60);
     const sellFlag = packet.riskFlags.find(
       (f) => f.code === "SELL_ROUTE_BLOCKED"
     );
@@ -635,6 +635,7 @@ describe("TailProof Deterministic Risk Engine", () => {
     });
 
     assert.equal(packet.verdict, "INSUFFICIENT_DATA");
+    assert.equal(packet.riskScore, null);
     const insuffFlag = packet.riskFlags.find(
       (f) => f.code === "INSUFFICIENT_EVIDENCE"
     );
@@ -669,5 +670,35 @@ describe("TailProof Deterministic Risk Engine", () => {
     assert.ok(blueChipFlag, "Expected LOW_DEX_FLOAT_VS_FDV flag");
     assert.equal(blueChipFlag.severity, "WARN");
     assert.match(blueChipFlag.detail, /CEX-dominated liquidity|locked supply/);
+  });
+
+  it("7. emits PARTIAL_VERIFICATION and caps verdict at WARN (never PASS) when RPC and Jupiter fail", () => {
+    const packet = evaluateTokenRisk({
+      tokenAddress: TEST_MINT,
+      evaluatedAt: TEST_TS,
+      tokenInfo: buildCleanTokenInfo(),
+      tokenPools: buildCleanTokenPools(),
+      topHolders: buildCleanTopHolders(),
+      onchain: {
+        ...buildCleanOnchain(),
+        ok: false,
+        error: { code: "RPC_ERROR", message: "RPC timeout" },
+      },
+      executionGuard: {
+        ...buildExecutionGuard(),
+        ok: false,
+        error: { code: "TIMEOUT", message: "Jupiter timeout" },
+      },
+    });
+
+    assert.equal(packet.verdict, "WARN");
+    assert.ok(packet.riskScore !== null && packet.riskScore >= 20);
+    const partialFlag = packet.riskFlags.find(
+      (f) => f.code === "PARTIAL_VERIFICATION"
+    );
+    assert.ok(partialFlag, "Expected PARTIAL_VERIFICATION flag");
+    assert.equal(partialFlag.severity, "WARN");
+    assert.match(partialFlag.detail, /Solana on-chain RPC/);
+    assert.match(partialFlag.detail, /Jupiter round-trip execution/);
   });
 });

@@ -1,5 +1,6 @@
 import "server-only";
 
+import { randomUUID } from "node:crypto";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { Redis } from "@upstash/redis";
@@ -29,6 +30,7 @@ export interface LedgerState {
 
 const REDIS_ENTRIES_KEY = "tailproof:ledger:entries";
 const REDIS_RUNS_KEY = "tailproof:scout:runs";
+const REDIS_SCOUT_LOCK_KEY = "tailproof:scout:lock";
 const MAX_ENTRIES = 100;
 const MAX_RUNS = 30;
 
@@ -40,8 +42,14 @@ interface MemoryLedgerStore {
   runs: ScoutRunRecord[];
 }
 
+interface MemoryScoutLock {
+  token: string;
+  expiresAtMs: number;
+}
+
 const globalForLedger = globalThis as typeof globalThis & {
   __tailproofMemoryLedger?: MemoryLedgerStore;
+  __tailproofScoutLock?: MemoryScoutLock | null;
 };
 
 function getMemoryStore(): MemoryLedgerStore {
@@ -185,5 +193,61 @@ export async function saveLedgerState(
     return "local_file";
   } catch {
     return "memory";
+  }
+}
+
+/**
+ * Acquires a distributed scout lock (Upstash Redis NX EX, or in-memory TTL locally).
+ * Returns a lock token if acquired, or null if another scout cycle is active.
+ */
+export async function acquireScoutLock(
+  ttlSeconds = 90
+): Promise<string | null> {
+  const token = randomUUID();
+  const redis = getUpstashClient();
+
+  if (redis) {
+    try {
+      const res = await redis.set(REDIS_SCOUT_LOCK_KEY, token, {
+        nx: true,
+        ex: ttlSeconds,
+      });
+      return res === "OK" ? token : null;
+    } catch {
+      // Fall through to in-memory lock if Redis check transiently errors
+    }
+  }
+
+  const nowMs = Date.now();
+  const current = globalForLedger.__tailproofScoutLock;
+  if (current && current.expiresAtMs > nowMs) {
+    return null;
+  }
+
+  globalForLedger.__tailproofScoutLock = {
+    token,
+    expiresAtMs: nowMs + ttlSeconds * 1000,
+  };
+  return token;
+}
+
+/**
+ * Safely releases the distributed scout lock only if it is still owned by `lockToken`.
+ */
+export async function releaseScoutLock(lockToken: string): Promise<void> {
+  const redis = getUpstashClient();
+  if (redis) {
+    try {
+      const current = await redis.get<string>(REDIS_SCOUT_LOCK_KEY);
+      if (current === lockToken) {
+        await redis.del(REDIS_SCOUT_LOCK_KEY);
+      }
+    } catch {
+      // Best-effort release; TTL guarantees eventual expiry
+    }
+  }
+
+  if (globalForLedger.__tailproofScoutLock?.token === lockToken) {
+    globalForLedger.__tailproofScoutLock = null;
   }
 }

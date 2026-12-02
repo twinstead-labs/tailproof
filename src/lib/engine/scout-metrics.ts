@@ -5,6 +5,11 @@ import type {
   Verdict,
 } from "@/lib/types/evidence";
 
+export const ONE_HOUR_MS = 60 * 60 * 1000;
+export const THREE_HOURS_MS = 3 * 60 * 60 * 1000;
+export const FOUR_HOURS_MS = 4 * 60 * 60 * 1000;
+export const TWELVE_HOURS_MS = 12 * 60 * 60 * 1000;
+
 export interface ClassifyAuditRealityInput {
   initialPriceUsd: number | null;
   initialLiquidityUsd: number | null;
@@ -32,6 +37,20 @@ export interface LedgerStats {
   pendingAuditsCount: number;
 }
 
+export interface PlannedAuditTarget {
+  entryIndex: number;
+  entry: AuditLedgerEntry;
+  due1h: boolean;
+  due4h: boolean;
+  hasPending: boolean;
+  createdMs: number;
+}
+
+export interface PlannedAuditBatch {
+  expired1hIndices: number[];
+  dueTargets: PlannedAuditTarget[];
+}
+
 function isResolvedCheckpoint(
   checkpoint: AuditCheckpoint | null
 ): checkpoint is AuditCheckpoint & {
@@ -44,9 +63,91 @@ function isResolvedCheckpoint(
   );
 }
 
+function isRetryableCheckpoint(checkpoint: AuditCheckpoint | null): boolean {
+  if (!checkpoint) {
+    return true;
+  }
+  return (
+    checkpoint.realityStatus === "PENDING" ||
+    checkpoint.realityStatus === "DATA_UNAVAILABLE"
+  );
+}
+
+/**
+ * Plans which ledger entries are eligible for T+1h (1h <= age < 3h) or
+ * T+4h (4h <= age <= 12h) verification, marks expired >3h PENDING 1h windows
+ * without double-stamping T+4h prices, and sorts PENDING strictly before
+ * DATA_UNAVAILABLE retries (oldest first) to prevent queue starvation.
+ */
+export function planAuditCheckpoints(
+  entries: AuditLedgerEntry[],
+  nowMs: number,
+  maxAuditsPerRun: number
+): PlannedAuditBatch {
+  const expired1hIndices: number[] = [];
+  const eligible: PlannedAuditTarget[] = [];
+
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i];
+    const createdMs = Date.parse(entry.createdAt);
+    if (!Number.isFinite(createdMs)) {
+      continue;
+    }
+
+    const ageMs = nowMs - createdMs;
+
+    if (
+      ageMs >= THREE_HOURS_MS &&
+      (!entry.check1h || entry.check1h.realityStatus === "PENDING")
+    ) {
+      expired1hIndices.push(i);
+    }
+
+    const due1h =
+      ageMs >= ONE_HOUR_MS &&
+      ageMs < THREE_HOURS_MS &&
+      isRetryableCheckpoint(entry.check1h);
+
+    const due4h =
+      ageMs >= FOUR_HOURS_MS &&
+      ageMs <= TWELVE_HOURS_MS &&
+      isRetryableCheckpoint(entry.check4h);
+
+    if (!due1h && !due4h) {
+      continue;
+    }
+
+    const hasPending =
+      (due1h && (!entry.check1h || entry.check1h.realityStatus === "PENDING")) ||
+      (due4h && (!entry.check4h || entry.check4h.realityStatus === "PENDING"));
+
+    eligible.push({
+      entryIndex: i,
+      entry,
+      due1h,
+      due4h,
+      hasPending,
+      createdMs,
+    });
+  }
+
+  eligible.sort((a, b) => {
+    if (a.hasPending !== b.hasPending) {
+      return a.hasPending ? -1 : 1;
+    }
+    return a.createdMs - b.createdMs;
+  });
+
+  return {
+    expired1hIndices,
+    dueTargets: eligible.slice(0, maxAuditsPerRun),
+  };
+}
+
 /**
  * Deterministically classifies T+1h / T+4h post-audit reality against T+0 snapshot.
- * Strictly fail-closed: missing live metrics become DATA_UNAVAILABLE (never 0).
+ * Strictly fail-closed: missing live metrics or uncomputable deltas become
+ * DATA_UNAVAILABLE (never 0 or false HOLDING_STABLE).
  */
 export function classifyAuditReality(
   input: ClassifyAuditRealityInput
@@ -88,6 +189,15 @@ export function classifyAuditReality(
           input.initialLiquidityUsd) *
         100
       : null;
+
+  if (priceChangePct === null && liquidityChangePct === null) {
+    return {
+      realityStatus: "DATA_UNAVAILABLE",
+      priceChangePct: null,
+      liquidityChangePct: null,
+      reason: "Unable to compute price or liquidity delta against T+0 baseline.",
+    };
+  }
 
   if (liquidityChangePct !== null && liquidityChangePct <= -30) {
     return {

@@ -70,7 +70,7 @@ export interface AuditLedgerEntry {
   poolName?: string | null;
   symbol: string | null;
   verdict: Verdict;
-  riskScore: number;
+  riskScore: number | null;
   initialPriceUsd: number | null;
   initialLiquidityUsd: number | null;
   liquidityToFdvPct: number | null;
