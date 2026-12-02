@@ -60,16 +60,22 @@ export interface AuditCheckpoint {
   priceChangePct: number | null;
   liquidityChangePct: number | null;
   realityStatus: AuditRealityStatus;
+  reason?: string | null;
 }
 
 export interface AuditLedgerEntry {
   id: string;
   tokenAddress: string;
   poolAddress: string | null;
+  poolName?: string | null;
   symbol: string | null;
   verdict: Verdict;
+  riskScore: number;
   initialPriceUsd: number | null;
   initialLiquidityUsd: number | null;
+  liquidityToFdvPct: number | null;
+  roundTripLossPct: number | null;
+  tokenProgram: string | null;
   riskFlags: RiskFlag[];
   createdAt: string;
   check1h: AuditCheckpoint | null;

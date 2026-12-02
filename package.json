@@ -8,10 +8,11 @@
     "start": "next start",
     "lint": "eslint",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test src/lib/engine/__tests__/risk-engine.test.ts src/lib/agent/__tests__/citation-guard.test.ts"
+    "test": "tsx --test src/lib/engine/__tests__/risk-engine.test.ts src/lib/agent/__tests__/citation-guard.test.ts src/lib/engine/__tests__/scout-engine.test.ts"
   },
   "dependencies": {
     "@ai-sdk/google": "^4.0.130",
+    "@upstash/redis": "^1.41.1",
     "ai": "^7.0.187",
     "next": "16.4.6",
     "react": "19.3.0",

@@ -189,6 +189,43 @@ export interface SolanaRecentTradesResult {
   evidence: SolanaRecentTradesEvidence;
 }
 
+export interface LongTailPoolOptions {
+  minAgeHours?: number;
+  maxAgeHours?: number;
+  minLiquidityUsd?: number;
+  limit?: number;
+  timeoutMs?: number;
+}
+
+export interface ScoutPoolCandidate {
+  poolAddress: string;
+  tokenAddress: string;
+  poolName: string | null;
+  baseSymbol: string | null;
+  priceUsd: number | null;
+  liquidityUsd: number | null;
+  fdvUsd: number | null;
+  volume24hUsd: number | null;
+  poolCreatedAt: string | null;
+  ageHours: number | null;
+  endpoint: string;
+  fetchedAt: string;
+}
+
+export interface SolanaLongTailPoolsResult {
+  candidates: ScoutPoolCandidate[];
+  fetchedAt: string;
+  endpoint: string;
+  usedFallback: boolean;
+}
+
+export interface SimpleTokenPriceEntry {
+  priceUsd: number | null;
+  fdvUsd: number | null;
+  marketCapUsd: number | null;
+  totalReserveInUsd: number | null;
+}
+
 // --- Zod schemas for CoinGecko Onchain JSON:API responses ---
 
 const NullableStringOrNumberSchema = z.union([z.string(), z.number()]).nullable().optional();
@@ -244,9 +281,46 @@ const MegafilterPoolItemSchema = z
   })
   .passthrough();
 
+const IncludedTokenSchema = z
+  .object({
+    id: z.string(),
+    type: z.string(),
+    attributes: z
+      .object({
+        address: z.string().nullable().optional(),
+        symbol: z.string().nullable().optional(),
+        name: z.string().nullable().optional(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
 const MegafilterResponseSchema = z
   .object({
     data: z.array(MegafilterPoolItemSchema),
+    included: z.array(IncludedTokenSchema).optional(),
+  })
+  .passthrough();
+
+const SimpleTokenPriceResponseSchema = z
+  .object({
+    data: z
+      .object({
+        id: z.string().optional(),
+        type: z.string().optional(),
+        attributes: z
+          .object({
+            token_prices: z.record(z.string(), NullableStringOrNumberSchema).optional(),
+            fdv_usd: z.record(z.string(), NullableStringOrNumberSchema).optional(),
+            market_cap_usd: z.record(z.string(), NullableStringOrNumberSchema).optional(),
+            total_reserve_in_usd: z
+              .record(z.string(), NullableStringOrNumberSchema)
+              .optional(),
+          })
+          .passthrough(),
+      })
+      .passthrough(),
   })
   .passthrough();
 
@@ -1349,4 +1423,247 @@ export async function fetchSolanaRecentTrades(
             }),
     },
   };
+}
+
+const EXCLUDED_MAINSTREAM_MINTS = new Set<string>([
+  WRAPPED_SOL_ADDRESS, // Wrapped SOL
+  "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v", // USDC
+  "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB", // USDT
+]);
+
+function computeAgeHours(isoTimestamp: string | null): number | null {
+  if (!isoTimestamp) {
+    return null;
+  }
+  const ms = Date.parse(isoTimestamp);
+  if (!Number.isFinite(ms)) {
+    return null;
+  }
+  const diffHours = (Date.now() - ms) / 3_600_000;
+  return Number.isFinite(diffHours) && diffHours >= 0 ? diffHours : null;
+}
+
+function normalizeLongTailCandidates(
+  payload: z.infer<typeof MegafilterResponseSchema>,
+  endpoint: string,
+  fetchedAt: string
+): ScoutPoolCandidate[] {
+  const tokenMap = new Map<
+    string,
+    { address: string | null; symbol: string | null }
+  >();
+  for (const item of payload.included ?? []) {
+    if (item.type === "token") {
+      tokenMap.set(item.id, {
+        address: parseNonEmptyString(item.attributes?.address),
+        symbol: parseNonEmptyString(item.attributes?.symbol),
+      });
+    }
+  }
+
+  const results: ScoutPoolCandidate[] = [];
+  for (const item of payload.data) {
+    const attrs = item.attributes ?? {};
+    const poolAddress =
+      parseNonEmptyString(attrs.address) ?? stripSolanaPrefix(item.id);
+    const baseRelId = item.relationships?.base_token?.data?.id;
+    const includedBase = baseRelId ? tokenMap.get(baseRelId) : undefined;
+    const tokenAddress =
+      parseNonEmptyString(attrs.base_token_address) ??
+      includedBase?.address ??
+      stripSolanaPrefix(baseRelId);
+
+    if (!poolAddress || !tokenAddress) {
+      continue;
+    }
+    if (EXCLUDED_MAINSTREAM_MINTS.has(tokenAddress)) {
+      continue;
+    }
+
+    const poolName = parseNonEmptyString(attrs.name);
+    const fallbackSymbol = poolName
+      ? parseNonEmptyString(poolName.split("/")[0])
+      : null;
+    const baseSymbol = includedBase?.symbol ?? fallbackSymbol;
+    const poolCreatedAt = parseNonEmptyString(attrs.pool_created_at);
+
+    results.push({
+      poolAddress,
+      tokenAddress,
+      poolName,
+      baseSymbol,
+      priceUsd: parseFiniteNumber(attrs.base_token_price_usd),
+      liquidityUsd: parseFiniteNumber(
+        attrs.reserve_in_usd ?? attrs.liquidity_usd
+      ),
+      fdvUsd: parseFiniteNumber(attrs.fdv_usd),
+      volume24hUsd: parseFiniteNumber(attrs.volume_usd?.h24),
+      poolCreatedAt,
+      ageHours: computeAgeHours(poolCreatedAt),
+      endpoint,
+      fetchedAt,
+    });
+  }
+  return results;
+}
+
+/**
+ * Discovers long-tail Solana pools via CoinGecko Megafilter (2h–72h default),
+ * falling back to `/onchain/networks/solana/new_pools` if fewer than 3
+ * non-stablecoin candidates are returned.
+ */
+export async function fetchSolanaLongTailPools(
+  options: LongTailPoolOptions = {}
+): Promise<SolanaLongTailPoolsResult> {
+  const minAgeHours = options.minAgeHours ?? 2;
+  const maxAgeHours = options.maxAgeHours ?? 72;
+  const minLiquidityUsd = options.minLiquidityUsd ?? 5000;
+  const limit = options.limit ?? 15;
+
+  const seenTokens = new Set<string>();
+  const collected: ScoutPoolCandidate[] = [];
+  let primaryEndpoint = "/onchain/pools/megafilter";
+  let primaryFetchedAt = new Date().toISOString();
+
+  try {
+    const primary = await cgFetch(
+      "/onchain/pools/megafilter",
+      {
+        networks: SOLANA_NETWORK_ID,
+        checks: "good_gt_score",
+        reserve_in_usd_min: minLiquidityUsd,
+        pool_created_hour_min: minAgeHours,
+        pool_created_hour_max: maxAgeHours,
+        sort: "h24_volume_usd_desc",
+        include: "base_token",
+      },
+      MegafilterResponseSchema,
+      options.timeoutMs
+    );
+
+    primaryEndpoint = primary.endpoint;
+    primaryFetchedAt = primary.fetchedAt;
+
+    for (const candidate of normalizeLongTailCandidates(
+      primary.payload,
+      primary.endpoint,
+      primary.fetchedAt
+    )) {
+      if (!seenTokens.has(candidate.tokenAddress)) {
+        seenTokens.add(candidate.tokenAddress);
+        collected.push(candidate);
+      }
+    }
+  } catch {
+    // Allow fallback to new_pools below
+  }
+
+  let usedFallback = false;
+  if (collected.length < 3) {
+    usedFallback = true;
+    const fallback = await cgFetch(
+      `/onchain/networks/${SOLANA_NETWORK_ID}/new_pools`,
+      { include: "base_token" },
+      MegafilterResponseSchema,
+      options.timeoutMs
+    );
+
+    primaryEndpoint = fallback.endpoint;
+    primaryFetchedAt = fallback.fetchedAt;
+
+    for (const candidate of normalizeLongTailCandidates(
+      fallback.payload,
+      fallback.endpoint,
+      fallback.fetchedAt
+    )) {
+      if (seenTokens.has(candidate.tokenAddress)) {
+        continue;
+      }
+      if (
+        candidate.liquidityUsd === null ||
+        candidate.liquidityUsd < minLiquidityUsd
+      ) {
+        continue;
+      }
+      if (candidate.ageHours === null || candidate.ageHours < 1) {
+        continue;
+      }
+      seenTokens.add(candidate.tokenAddress);
+      collected.push(candidate);
+    }
+  }
+
+  return {
+    candidates: collected.slice(0, limit),
+    fetchedAt: primaryFetchedAt,
+    endpoint: primaryEndpoint,
+    usedFallback,
+  };
+}
+
+function lookupRecordNumber(
+  record: Record<string, string | number | null | undefined> | undefined,
+  address: string
+): number | null {
+  if (!record) {
+    return null;
+  }
+  if (Object.prototype.hasOwnProperty.call(record, address)) {
+    return parseFiniteNumber(record[address]);
+  }
+  const lower = address.toLowerCase();
+  if (Object.prototype.hasOwnProperty.call(record, lower)) {
+    return parseFiniteNumber(record[lower]);
+  }
+  return null;
+}
+
+/**
+ * Fetches batch Solana token prices, market cap / FDV, and total reserves
+ * from `/onchain/simple/networks/solana/token_price/{addresses}` (up to 20 per call).
+ */
+export async function fetchSolanaSimpleTokenPrices(
+  tokenAddresses: string[],
+  options: { timeoutMs?: number } = {}
+): Promise<Record<string, SimpleTokenPriceEntry>> {
+  const uniqueAddresses = Array.from(
+    new Set(
+      tokenAddresses.map((addr) => addr.trim()).filter((addr) => addr.length > 0)
+    )
+  );
+
+  const result: Record<string, SimpleTokenPriceEntry> = {};
+  if (uniqueAddresses.length === 0) {
+    return result;
+  }
+
+  const chunkSize = 20;
+  for (let i = 0; i < uniqueAddresses.length; i += chunkSize) {
+    const chunk = uniqueAddresses.slice(i, i + chunkSize);
+    const encodedChunk = chunk.map((addr) => encodeURIComponent(addr)).join(",");
+    const path = `/onchain/simple/networks/${SOLANA_NETWORK_ID}/token_price/${encodedChunk}`;
+
+    const { payload } = await cgFetch(
+      path,
+      {
+        include_market_cap: "true",
+        include_24hr_vol: "true",
+        include_total_reserve_in_usd: "true",
+      },
+      SimpleTokenPriceResponseSchema,
+      options.timeoutMs
+    );
+
+    const attrs = payload.data.attributes;
+    for (const addr of chunk) {
+      result[addr] = {
+        priceUsd: lookupRecordNumber(attrs.token_prices, addr),
+        fdvUsd: lookupRecordNumber(attrs.fdv_usd, addr),
+        marketCapUsd: lookupRecordNumber(attrs.market_cap_usd, addr),
+        totalReserveInUsd: lookupRecordNumber(attrs.total_reserve_in_usd, addr),
+      };
+    }
+  }
+
+  return result;
 }

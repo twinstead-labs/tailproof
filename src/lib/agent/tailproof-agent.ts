@@ -40,7 +40,7 @@ import {
 
 export const DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite";
 const GEMINI_TIMEOUT_MS = 15_000;
-const GEMINI_MAX_OUTPUT_TOKENS = 700;
+const GEMINI_MAX_OUTPUT_TOKENS = 1500;
 const GEMINI_TEMPERATURE = 0.1;
 
 export type AgentToolName =
@@ -118,7 +118,8 @@ STRICT NON-NEGOTIABLE RULES:
 2. NEVER invent, estimate, or extrapolate any number, percentage, price, liquidity, or authority status not explicitly present in the "evidence" array.
 3. For EVERY factual metric or value you mention, cite its exact inline evidence ID in double brackets immediately after the figure, e.g. [[cg.token.price_usd]] or [[jup.computed.round_trip_loss_pct]].
 4. ONLY use double-bracket [[...]] citations for IDs present in "evidence". NEVER put IDs from "missingEvidenceIds" inside [[...]] brackets; mention missing fields in plain backticks (e.g. \`cg.token.fdv_usd\`) and explicitly state they are UNAVAILABLE.
-5. Keep your tone objective, concise, and quantitative.
+5. Format numbers cleanly for human readability (e.g., 2 decimal places for percentages and USD amounts >= $1, 4-6 significant digits for sub-$1 prices/SOL amounts) instead of raw 16-digit floats, and keep all 4 sections concise so the entire memo completes cleanly.
+6. Keep your tone objective, concise, and quantitative.
 
 REQUIRED OUTPUT STRUCTURE (exact 4 Markdown headings):
 ### Verdict Summary
@@ -353,7 +354,7 @@ export async function runTailProofAgentStream(
     if (primaryPoolAddr) {
       try {
         ohlcv = await fetchSolanaPoolOhlcv(primaryPoolAddr, {
-          timeoutMs: 1500,
+          timeoutMs: 2000,
         });
       } catch (err: unknown) {
         sourceErrors.push(extractError("COINGECKO_OHLCV", err));

@@ -155,7 +155,7 @@ export async function runDeterministicAudit(
 
   if (primaryPoolAddr) {
     try {
-      ohlcv = await fetchSolanaPoolOhlcv(primaryPoolAddr, { timeoutMs: 1500 });
+      ohlcv = await fetchSolanaPoolOhlcv(primaryPoolAddr, { timeoutMs: 2000 });
     } catch (err: unknown) {
       sourceErrors.push(extractError("COINGECKO_OHLCV", err));
     }
