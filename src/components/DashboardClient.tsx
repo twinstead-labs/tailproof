@@ -153,8 +153,8 @@ export function DashboardClient() {
   const [sweepNotice, setSweepNotice] = useState<string | null>(null);
   const [cronDrawerOpen, setCronDrawerOpen] = useState(false);
 
-  const fetchLedgerPayload = useCallback(async () => {
-    const res = await fetch("/api/ledger", { cache: "no-store" });
+  const fetchLedgerPayload = useCallback(async (signal?: AbortSignal) => {
+    const res = await fetch("/api/ledger", { cache: "no-store", signal });
     if (!res.ok) {
       throw new Error(`Failed to fetch ledger (HTTP ${res.status})`);
     }
@@ -186,27 +186,28 @@ export function DashboardClient() {
   );
 
   useEffect(() => {
-    let active = true;
-    fetchLedgerPayload()
+    const controller = new AbortController();
+    fetchLedgerPayload(controller.signal)
       .then((data) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
         setLedger(data);
         setFetchError(null);
       })
       .catch((err: unknown) => {
-        if (!active) return;
+        if (controller.signal.aborted) return;
+        if (err instanceof Error && err.name === "AbortError") return;
         setFetchError(
           err instanceof Error ? err.message : "Failed to load ledger."
         );
       })
       .finally(() => {
-        if (active) {
+        if (!controller.signal.aborted) {
           setLoading(false);
         }
       });
 
     return () => {
-      active = false;
+      controller.abort();
     };
   }, [fetchLedgerPayload]);
 
@@ -509,8 +510,15 @@ export function DashboardClient() {
         ) : null}
 
         {fetchError ? (
-          <div className="rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300">
-            {fetchError}
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3.5 py-2 text-xs text-rose-300">
+            <span>{fetchError}</span>
+            <button
+              type="button"
+              onClick={() => void loadLedger(false)}
+              className="rounded border border-rose-500/40 bg-rose-500/20 px-2.5 py-1 font-medium text-rose-200 transition-colors hover:bg-rose-500/30"
+            >
+              Retry
+            </button>
           </div>
         ) : null}
       </section>
