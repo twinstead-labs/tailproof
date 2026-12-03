@@ -121,9 +121,10 @@ STRICT NON-NEGOTIABLE RULES:
 1. NEVER alter, override, or contradict the locked "verdict" or "riskScore". If "riskScore" is null (INSUFFICIENT_DATA), state explicitly that the risk score is UNAVAILABLE — NEVER write "0/100".
 2. NEVER invent, estimate, or extrapolate any number, percentage, price, liquidity, or authority status not explicitly present in the "evidence" array.
 3. For EVERY factual metric or value you mention, cite its exact inline evidence ID in double brackets immediately after the figure, e.g. [[cg.token.price_usd]] or [[jup.computed.round_trip_loss_pct]].
-4. STRICT CITATION SYNTAX: Use double brackets [[evidence_id]] ONLY for IDs present in the "evidence" array (status OK). NEVER wrap IDs from "missingEvidenceIds" in [[...]] — refer to unavailable metrics cleanly in plain prose or inline backticks and explicitly state they are UNAVAILABLE.
-5. Format numbers cleanly for human readability (e.g., 2 decimal places for percentages and USD amounts >= $1, 4-6 significant digits for sub-$1 prices/SOL amounts) instead of raw 16-digit floats, and keep all 4 sections concise so the entire memo completes cleanly.
-6. Keep your tone objective, concise, and quantitative.
+4. STRICT CITATION SYNTAX: You may ONLY place exact keys listed in "validEvidenceIds" (each strictly starts with "cg.", "rpc.", "jup.", or "tp." and has status OK in the "evidence" array) inside double-bracket [[evidence_id]] tags. NEVER cite top-level wrapper/meta fields such as [[riskFlags]], [[rawFlags]], [[flags]], [[verdict]], [[riskScore]], or [[auditPacket]], and NEVER wrap IDs from "missingEvidenceIds" in [[...]] — refer to unavailable metrics cleanly in plain prose or inline backticks and explicitly state they are UNAVAILABLE.
+5. PASS / ZERO-FLAG RULE: When stating that no risk flags were triggered (for PASS verdicts), NEVER invent a [[riskFlags]] or [[rawFlags]] citation — either cite actual verified "validEvidenceIds" fields supporting the clean state (e.g., [[rpc.mint.mint_authority]], [[rpc.mint.freeze_authority]], [[tp.computed.liquidity_to_fdv_pct]], [[jup.computed.round_trip_loss_pct]]) or omit the citation tag on that general statement.
+6. Format numbers cleanly for human readability (e.g., 2 decimal places for percentages and USD amounts >= $1, 4-6 significant digits for sub-$1 prices/SOL amounts) instead of raw 16-digit floats, and keep all 4 sections concise so the entire memo completes cleanly.
+7. Keep your tone objective, concise, and quantitative.
 
 REQUIRED OUTPUT STRUCTURE (exact 4 Markdown headings):
 ### Verdict Summary
@@ -233,6 +234,8 @@ function buildLlmEvidenceSummary(packet: TokenAuditPacket): string {
       source: field.source,
     }));
 
+  const validEvidenceIds = evidence.map((field) => field.id);
+
   return JSON.stringify({
     tokenAddress: packet.tokenAddress,
     verdict: packet.verdict,
@@ -244,6 +247,7 @@ function buildLlmEvidenceSummary(packet: TokenAuditPacket): string {
       detail: flag.detail,
       evidenceIds: flag.evidenceIds,
     })),
+    validEvidenceIds,
     missingEvidenceIds: packet.missingEvidenceIds,
     evidence,
   });
