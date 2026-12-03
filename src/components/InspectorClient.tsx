@@ -6,12 +6,15 @@ import {
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
+  Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Cpu,
+  Download,
   ExternalLink,
   Layers,
+  Link2,
   Loader2,
   Search,
   ShieldAlert,
@@ -425,6 +428,8 @@ export function InspectorClient() {
       ? packet.pillars.tokenPools.evidence.primaryPoolAddress.value
       : null;
 
+  const [linkCopied, setLinkCopied] = useState(false);
+
   const openEvidenceById = (id: string) => {
     const field = Object.prototype.hasOwnProperty.call(evidenceMap, id)
       ? evidenceMap[id]
@@ -432,6 +437,37 @@ export function InspectorClient() {
     if (field) {
       setSelectedEvidence(field);
     }
+  };
+
+  const handleCopyAuditLink = async () => {
+    if (!packet || typeof window === "undefined") return;
+    const url = `${window.location.origin}/inspect?address=${encodeURIComponent(packet.tokenAddress)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      setLinkCopied(true);
+      window.setTimeout(() => setLinkCopied(false), 1800);
+    } catch {
+      // Clipboard API unavailable
+    }
+  };
+
+  const handleExportJson = () => {
+    if (!packet || typeof window === "undefined") return;
+    const rawSlug = tokenSymbol?.trim() || shortenAddress(packet.tokenAddress, 4, 4);
+    const safeSlug =
+      rawSlug.toLowerCase().replace(/[^a-z0-9_-]/g, "") ||
+      packet.tokenAddress.slice(0, 8);
+    const blob = new Blob([JSON.stringify(packet, null, 2)], {
+      type: "application/json",
+    });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `tailproof-audit-${safeSlug}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    window.URL.revokeObjectURL(url);
   };
 
   const liqToFdvVal =
@@ -697,11 +733,31 @@ export function InspectorClient() {
                       href={`https://solscan.io/token/${encodeURIComponent(packet.tokenAddress)}`}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1 font-mono text-[11px] text-zinc-400 transition-colors hover:text-emerald-400"
+                      className="inline-flex items-center gap-1 whitespace-nowrap font-mono text-[11px] text-zinc-400 transition-colors hover:text-emerald-400"
                     >
                       <span>Solscan</span>
                       <ExternalLink className="h-3 w-3" />
                     </a>
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyAuditLink()}
+                      className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-zinc-300 transition-colors hover:border-zinc-700 hover:text-white"
+                    >
+                      {linkCopied ? (
+                        <Check className="h-3 w-3 text-emerald-400" />
+                      ) : (
+                        <Link2 className="h-3 w-3 text-zinc-400" />
+                      )}
+                      <span>{linkCopied ? "Copied" : "Copy Audit Link"}</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleExportJson}
+                      className="inline-flex items-center gap-1 whitespace-nowrap rounded border border-zinc-800 bg-zinc-950 px-2 py-0.5 font-mono text-[11px] text-zinc-300 transition-colors hover:border-emerald-500/40 hover:text-emerald-300"
+                    >
+                      <Download className="h-3 w-3 text-zinc-400" />
+                      <span>Export JSON</span>
+                    </button>
                   </div>
                 </div>
               </div>

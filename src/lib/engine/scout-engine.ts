@@ -92,8 +92,8 @@ export async function runAutonomousScoutCycle(
   }
 
   try {
-    const maxNewCalls = options.maxNewCalls ?? 3;
-    const maxAuditsPerRun = options.maxAuditsPerRun ?? 5;
+    const maxNewCalls = options.maxNewCalls ?? 2;
+    const maxAuditsPerRun = options.maxAuditsPerRun ?? 10;
     const dedupHours = options.dedupHours ?? 6;
     const dedupWindowMs = dedupHours * ONE_HOUR_MS;
 
@@ -111,6 +111,7 @@ export async function runAutonomousScoutCycle(
       candidatesFound = scoutResult.candidates.length;
 
       const recentTokens = new Set<string>();
+      const recentSymbols = new Set<string>();
       for (const existing of entries) {
         const createdMs = Date.parse(existing.createdAt);
         if (
@@ -118,12 +119,36 @@ export async function runAutonomousScoutCycle(
           startedMs - createdMs <= dedupWindowMs
         ) {
           recentTokens.add(existing.tokenAddress);
+          const normalizedSymbol = existing.symbol?.trim().toLowerCase();
+          if (normalizedSymbol) {
+            recentSymbols.add(normalizedSymbol);
+          }
         }
       }
 
-      const selected = scoutResult.candidates
-        .filter((c) => !recentTokens.has(c.tokenAddress))
-        .slice(0, maxNewCalls);
+      const selected: typeof scoutResult.candidates = [];
+      for (const candidate of scoutResult.candidates) {
+        if (selected.length >= maxNewCalls) {
+          break;
+        }
+        if (recentTokens.has(candidate.tokenAddress)) {
+          continue;
+        }
+        const normalizedCandidateSymbol = candidate.baseSymbol
+          ?.trim()
+          .toLowerCase();
+        if (
+          normalizedCandidateSymbol &&
+          recentSymbols.has(normalizedCandidateSymbol)
+        ) {
+          continue;
+        }
+        selected.push(candidate);
+        recentTokens.add(candidate.tokenAddress);
+        if (normalizedCandidateSymbol) {
+          recentSymbols.add(normalizedCandidateSymbol);
+        }
+      }
 
       for (const candidate of selected) {
         try {

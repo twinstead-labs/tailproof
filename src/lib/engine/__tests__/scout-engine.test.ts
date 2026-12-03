@@ -203,6 +203,10 @@ describe("TailProof Self-Auditing Scout Metrics", () => {
     assert.equal(stats.audited4hCount, 1);
     assert.equal(stats.warnOrBlockAudited, 2);
     assert.equal(stats.warnOrBlockMaterializedRisk, 2);
+    assert.equal(stats.blockAudited, 1);
+    assert.equal(stats.blockMaterializedRisk, 1);
+    assert.equal(stats.warnAudited, 1);
+    assert.equal(stats.warnMaterializedRisk, 1);
     assert.equal(stats.passAudited, 1);
     assert.equal(stats.passHeldStable, 1);
     assert.equal(stats.pendingAuditsCount, 3);

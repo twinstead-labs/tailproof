@@ -595,14 +595,28 @@ describe("TailProof Deterministic Risk Engine", () => {
     );
   });
 
-  it("4. keeps liquidityToFdvPct strictly UNAVAILABLE (value: null, never 0) when fdvUsd is missing", () => {
+  it("4. keeps liquidityToFdvPct strictly UNAVAILABLE (value: null, never 0) when both fdvUsd and derived FDV inputs are missing", () => {
+    const cleanOnchain = buildCleanOnchain();
     const packet = evaluateTokenRisk({
       tokenAddress: TEST_MINT,
       evaluatedAt: TEST_TS,
       tokenInfo: buildCleanTokenInfo(),
       tokenPools: buildCleanTokenPools({ fdvUsd: null }),
       topHolders: buildCleanTopHolders(),
-      onchain: buildCleanOnchain(),
+      onchain: {
+        ...cleanOnchain,
+        evidence: {
+          ...cleanOnchain.evidence,
+          supplyRaw: unavailableEvidence({
+            id: "rpc.mint.supply_raw",
+            label: "Mint Raw Supply",
+            source: "SOLANA_RPC",
+            endpoint: "RPC:getAccountInfo(jsonParsed)",
+            rawPath: "result.value.data.parsed.info.supply",
+            fetchedAt: TEST_TS,
+          }),
+        },
+      },
       executionGuard: buildExecutionGuard(),
     });
 
@@ -618,6 +632,11 @@ describe("TailProof Deterministic Risk Engine", () => {
     assert.equal(
       packet.riskFlags.some((f) => f.code === "CRITICAL_LIQ_TO_FDV"),
       false
+    );
+    assert.equal(packet.verdict, "WARN");
+    assert.ok(
+      packet.riskFlags.some((f) => f.code === "PARTIAL_VERIFICATION"),
+      "Expected PARTIAL_VERIFICATION when liquidityToFdvPct is UNAVAILABLE"
     );
   });
 
@@ -645,14 +664,14 @@ describe("TailProof Deterministic Risk Engine", () => {
     );
   });
 
-  it("6. calibrates blue-chip tokens (Liq/FDV < 0.5% with >= $1M DEX liquidity) as LOW_DEX_FLOAT_VS_FDV WARN instead of BLOCK", () => {
+  it("6. calibrates blue-chip tokens (Liq/FDV < 0.5% with >= $1M DEX liquidity AND gtScore >= 65) as LOW_DEX_FLOAT_VS_FDV WARN instead of BLOCK", () => {
     const packet = evaluateTokenRisk({
       tokenAddress: TEST_MINT,
       evaluatedAt: TEST_TS,
       tokenInfo: buildCleanTokenInfo(),
       tokenPools: buildCleanTokenPools({
         fdvUsd: 1_000_000_000,
-        totalReserveInUsd: 2_000_000, // 0.2% Liq/FDV, >= $1M DEX depth
+        totalReserveInUsd: 2_000_000, // 0.2% Liq/FDV, >= $1M DEX depth, gtScore = 85
       }),
       topHolders: buildCleanTopHolders(),
       onchain: buildCleanOnchain(),
@@ -669,6 +688,10 @@ describe("TailProof Deterministic Risk Engine", () => {
     );
     assert.ok(blueChipFlag, "Expected LOW_DEX_FLOAT_VS_FDV flag");
     assert.equal(blueChipFlag.severity, "WARN");
+    assert.ok(
+      blueChipFlag.evidenceIds.includes("cg.token_info.gt_score"),
+      "Expected LOW_DEX_FLOAT_VS_FDV to cite cg.token_info.gt_score"
+    );
     assert.match(blueChipFlag.detail, /CEX-dominated liquidity|locked supply/);
   });
 
@@ -700,5 +723,182 @@ describe("TailProof Deterministic Risk Engine", () => {
     assert.equal(partialFlag.severity, "WARN");
     assert.match(partialFlag.detail, /Solana on-chain RPC/);
     assert.match(partialFlag.detail, /Jupiter round-trip execution/);
+  });
+
+  it("8. derives on-chain FDV fallback (tp.computed.derived_fdv_usd) when cg.token.fdv_usd is missing and catches CRITICAL_LIQ_TO_FDV", () => {
+    const pools = buildCleanTokenPools({
+      fdvUsd: null,
+      totalReserveInUsd: 50_000,
+    });
+    const cleanOnchain = buildCleanOnchain();
+    // Price $0.05 * (1,000,000,000 tokens = 1e15 raw @ 6 decimals) = $50,000,000 derived FDV
+    // $50,000 / $50,000,000 = 0.10% Liq/FDV -> CRITICAL_LIQ_TO_FDV -> BLOCK
+    const packet = evaluateTokenRisk({
+      tokenAddress: TEST_MINT,
+      evaluatedAt: TEST_TS,
+      tokenInfo: buildCleanTokenInfo(),
+      tokenPools: {
+        ...pools,
+        evidence: {
+          ...pools.evidence,
+          priceUsd: okEvidence({
+            id: "cg.token.price_usd",
+            label: "Token Price (USD)",
+            value: 0.05,
+            source: "COINGECKO_TOKEN_POOLS",
+            endpoint: pools.endpoint,
+            rawPath: "data.attributes.price_usd",
+            fetchedAt: TEST_TS,
+          }),
+        },
+      },
+      topHolders: buildCleanTopHolders(),
+      onchain: {
+        ...cleanOnchain,
+        evidence: {
+          ...cleanOnchain.evidence,
+          supplyRaw: okEvidence({
+            id: "rpc.mint.supply_raw",
+            label: "Mint Raw Supply",
+            value: "1000000000000000",
+            source: "SOLANA_RPC",
+            endpoint: cleanOnchain.endpoint,
+            rawPath: "result.value.data.parsed.info.supply",
+            fetchedAt: TEST_TS,
+          }),
+        },
+      },
+      executionGuard: buildExecutionGuard({ roundTripLossPct: 0.5 }),
+    });
+
+    const derivedField = packet.evidenceMap["tp.computed.derived_fdv_usd"];
+    assert.ok(derivedField && derivedField.status === "OK");
+    assert.equal(derivedField.value, 50_000_000);
+    assert.equal(packet.computedMetrics.liquidityToFdvPct.status, "OK");
+    assert.ok(
+      Math.abs((packet.computedMetrics.liquidityToFdvPct.value ?? 0) - 0.1) <
+        1e-6
+    );
+    assert.equal(packet.verdict, "BLOCK");
+    const critFlag = packet.riskFlags.find(
+      (f) => f.code === "CRITICAL_LIQ_TO_FDV"
+    );
+    assert.ok(critFlag, "Expected CRITICAL_LIQ_TO_FDV flag");
+    assert.ok(
+      critFlag.evidenceIds.includes("tp.computed.derived_fdv_usd"),
+      "Expected CRITICAL_LIQ_TO_FDV to cite tp.computed.derived_fdv_usd"
+    );
+  });
+
+  it("9. requires BOTH >= $1M liquidity AND gtScore >= 65 for LOW_DEX_FLOAT_VS_FDV exception (otherwise BLOCK)", () => {
+    const cleanInfo = buildCleanTokenInfo();
+    const lowScorePacket = evaluateTokenRisk({
+      tokenAddress: TEST_MINT,
+      evaluatedAt: TEST_TS,
+      tokenInfo: {
+        ...cleanInfo,
+        evidence: {
+          ...cleanInfo.evidence,
+          gtScore: okEvidence({
+            id: "cg.token_info.gt_score",
+            label: "GeckoTerminal Score",
+            value: 35,
+            source: "COINGECKO_TOKEN_INFO",
+            endpoint: cleanInfo.endpoint,
+            rawPath: "data.attributes.gt_score",
+            fetchedAt: TEST_TS,
+          }),
+        },
+      },
+      tokenPools: buildCleanTokenPools({
+        fdvUsd: 1_000_000_000,
+        totalReserveInUsd: 2_000_000, // >= $1M liq, 0.2% Liq/FDV, gtScore = 35
+      }),
+      topHolders: buildCleanTopHolders(),
+      onchain: buildCleanOnchain(),
+      executionGuard: buildExecutionGuard({ roundTripLossPct: 0.4 }),
+    });
+
+    assert.equal(lowScorePacket.verdict, "BLOCK");
+    assert.ok(
+      lowScorePacket.riskFlags.some((f) => f.code === "CRITICAL_LIQ_TO_FDV")
+    );
+    assert.equal(
+      lowScorePacket.riskFlags.some((f) => f.code === "LOW_DEX_FLOAT_VS_FDV"),
+      false
+    );
+
+    const unavailableScorePacket = evaluateTokenRisk({
+      tokenAddress: TEST_MINT,
+      evaluatedAt: TEST_TS,
+      tokenInfo: {
+        ...cleanInfo,
+        evidence: {
+          ...cleanInfo.evidence,
+          gtScore: unavailableEvidence({
+            id: "cg.token_info.gt_score",
+            label: "GeckoTerminal Score",
+            source: "COINGECKO_TOKEN_INFO",
+            endpoint: cleanInfo.endpoint,
+            rawPath: "data.attributes.gt_score",
+            fetchedAt: TEST_TS,
+          }),
+        },
+      },
+      tokenPools: buildCleanTokenPools({
+        fdvUsd: 1_000_000_000,
+        totalReserveInUsd: 2_000_000,
+      }),
+      topHolders: buildCleanTopHolders(),
+      onchain: buildCleanOnchain(),
+      executionGuard: buildExecutionGuard({ roundTripLossPct: 0.4 }),
+    });
+
+    assert.equal(unavailableScorePacket.verdict, "BLOCK");
+    assert.ok(
+      unavailableScorePacket.riskFlags.some(
+        (f) => f.code === "CRITICAL_LIQ_TO_FDV"
+      )
+    );
+    assert.equal(
+      unavailableScorePacket.riskFlags.some(
+        (f) => f.code === "LOW_DEX_FLOAT_VS_FDV"
+      ),
+      false
+    );
+  });
+
+  it("10. triggers PARTIAL_VERIFICATION and caps verdict at WARN when effectiveTop10Pct is UNAVAILABLE", () => {
+    const cleanInfo = buildCleanTokenInfo();
+    const packet = evaluateTokenRisk({
+      tokenAddress: TEST_MINT,
+      evaluatedAt: TEST_TS,
+      tokenInfo: {
+        ...cleanInfo,
+        evidence: {
+          ...cleanInfo.evidence,
+          holders: unavailableEvidence({
+            id: "cg.token_info.holders",
+            label: "Holder Distribution",
+            source: "COINGECKO_TOKEN_INFO",
+            endpoint: cleanInfo.endpoint,
+            rawPath: "data.attributes.holders",
+            fetchedAt: TEST_TS,
+          }),
+        },
+      },
+      tokenPools: buildCleanTokenPools(),
+      topHolders: null,
+      onchain: buildCleanOnchain(),
+      executionGuard: buildExecutionGuard({ roundTripLossPct: 0.4 }),
+    });
+
+    assert.equal(packet.computedMetrics.effectiveTop10Pct.status, "UNAVAILABLE");
+    assert.equal(packet.verdict, "WARN");
+    const partialFlag = packet.riskFlags.find(
+      (f) => f.code === "PARTIAL_VERIFICATION"
+    );
+    assert.ok(partialFlag, "Expected PARTIAL_VERIFICATION flag");
+    assert.match(partialFlag.detail, /Top-10 holder concentration/);
   });
 });

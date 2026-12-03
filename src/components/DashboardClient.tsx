@@ -17,7 +17,14 @@ import {
 } from "lucide-react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
-import { type FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import {
+  type FormEvent,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+} from "react";
 import { CopyButton } from "@/components/CopyButton";
 import {
   ProgramBadge,
@@ -49,9 +56,6 @@ interface LedgerApiResponse {
   attribution: string;
   disclaimer: string;
 }
-
-const GITHUB_ACTIONS_WORKFLOW_URL =
-  "https://github.com/twinstead-labs/tailproof/actions/workflows/autonomous-scout.yml";
 
 const JUDGE_SAMPLES = [
   {
@@ -156,6 +160,7 @@ export function DashboardClient() {
   const [sweeping, setSweeping] = useState(false);
   const [sweepNotice, setSweepNotice] = useState<string | null>(null);
   const [cronDrawerOpen, setCronDrawerOpen] = useState(false);
+  const cronTrailRef = useRef<HTMLElement | null>(null);
 
   const fetchLedgerPayload = useCallback(async (signal?: AbortSignal) => {
     const res = await fetch("/api/ledger", { cache: "no-store", signal });
@@ -236,7 +241,7 @@ export function DashboardClient() {
       });
       if (res.status === 401 || res.status === 503) {
         setSweepNotice(
-          "Autonomous sweep runs on schedule via GitHub Actions Cron; manual trigger is restricted in production."
+          "Autonomous sweep runs on schedule via QStash Cron; manual trigger is restricted in production."
         );
         return;
       }
@@ -383,10 +388,10 @@ export function DashboardClient() {
           </div>
         </div>
 
-        {/* Card 2: WARN / BLOCK Verified Reality */}
+        {/* Card 2: Flagged Risk Materialized (<=4h) */}
         <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/35 p-4">
           <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>WARN / BLOCK Verified Reality</span>
+            <span>Flagged Risk Materialized (≤4h)</span>
             <ShieldAlert className="h-3.5 w-3.5 text-rose-400" />
           </div>
           <div className="mt-2 font-mono text-2xl font-semibold tabular-nums text-white">
@@ -405,15 +410,21 @@ export function DashboardClient() {
               </span>
             )}
           </div>
+          {!loading && stats && stats.warnOrBlockAudited > 0 ? (
+            <div className="mt-1.5 font-mono text-[11px] tabular-nums text-zinc-300">
+              BLOCK {stats.blockMaterializedRisk}/{stats.blockAudited} · WARN{" "}
+              {stats.warnMaterializedRisk}/{stats.warnAudited}
+            </div>
+          ) : null}
           <p className="mt-2 text-[11px] text-zinc-500">
-            Materialized LP drain (&ge;30%) or drop (&ge;40%) within 4h
+            Flagged calls suffering &ge;30% LP drain or &ge;40% drop within 4h
           </p>
         </div>
 
-        {/* Card 3: PASS Stability Rate */}
+        {/* Card 3: Verified PASS Survival (<=4h) */}
         <div className="rounded-xl border border-zinc-800/90 bg-zinc-900/35 p-4">
           <div className="flex items-center justify-between text-xs text-zinc-400">
-            <span>PASS Stability Rate</span>
+            <span>Verified PASS Survival (≤4h)</span>
             <ShieldCheck className="h-3.5 w-3.5 text-emerald-400" />
           </div>
           <div className="mt-2 font-mono text-2xl font-semibold tabular-nums text-white">
@@ -433,7 +444,7 @@ export function DashboardClient() {
             )}
           </div>
           <p className="mt-2 text-[11px] text-zinc-500">
-            PASS calls holding stable at T+1h / T+4h checkpoints
+            Verified PASS calls holding stable at T+1h / T+4h checkpoints
           </p>
         </div>
 
@@ -506,19 +517,28 @@ export function DashboardClient() {
             </button>
             {ledger?.manualSweepAllowed === false ? (
               <div className="flex flex-wrap items-center gap-2">
-                <span className="inline-flex items-center gap-1.5 rounded-md border border-zinc-800 bg-zinc-900/80 px-2.5 py-1.5 font-mono text-[11px] text-zinc-300">
+                <span className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-zinc-800 bg-zinc-900/80 px-2.5 py-1.5 font-mono text-[11px] text-zinc-300">
                   <Clock className="h-3 w-3 text-emerald-400" />
-                  <span>Cron: Every 30m</span>
+                  <span>QStash Cron: Every 30m</span>
                 </span>
-                <a
-                  href={GITHUB_ACTIONS_WORKFLOW_URL}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1.5 rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCronDrawerOpen(true);
+                    window.requestAnimationFrame(() => {
+                      cronTrailRef.current?.scrollIntoView({
+                        behavior: "smooth",
+                        block: "start",
+                      });
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-md border border-emerald-500/35 bg-emerald-500/10 px-3 py-1.5 font-mono text-xs font-medium text-emerald-300 transition-colors hover:bg-emerald-500/20"
                 >
-                  <span>GitHub Actions</span>
-                  <ExternalLink className="h-3 w-3" />
-                </a>
+                  <Terminal className="h-3 w-3" />
+                  <span>
+                    Audit Trail ({ledger.recentRuns.length} runs)
+                  </span>
+                </button>
               </div>
             ) : (
               <button
@@ -613,197 +633,371 @@ export function DashboardClient() {
             </div>
           </div>
         ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full min-w-[1120px] border-collapse text-left">
-              <thead>
-                <tr className="border-b border-zinc-800/80 bg-zinc-950/60 font-mono text-[11px] uppercase tracking-wider text-zinc-500">
-                  <th className="px-4 py-3 font-medium">Token / Pool</th>
-                  <th className="px-4 py-3 font-medium">T+0 Call</th>
-                  <th className="px-4 py-3 font-medium">T+0 Snapshot</th>
-                  <th className="px-4 py-3 font-medium">T+1h Reality</th>
-                  <th className="px-4 py-3 font-medium">T+4h Reality</th>
-                  <th className="px-4 py-3 text-right font-medium">Action</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-zinc-800/70 text-xs">
-                {filteredEntries.map((entry) => {
-                  const visibleFlags = entry.riskFlags.slice(0, 2);
-                  const hiddenFlagCount = Math.max(
-                    0,
-                    entry.riskFlags.length - visibleFlags.length
-                  );
+          <>
+            {/* Desktop Table */}
+            <div className="hidden overflow-x-auto md:block">
+              <table className="w-full min-w-[1140px] border-collapse text-left">
+                <thead>
+                  <tr className="border-b border-zinc-800/80 bg-zinc-950/60 font-mono text-[11px] uppercase tracking-wider text-zinc-500">
+                    <th className="px-4 py-3 font-medium">Token / Pool</th>
+                    <th className="px-4 py-3 font-medium">T+0 Call</th>
+                    <th className="px-4 py-3 font-medium">T+0 Snapshot</th>
+                    <th className="px-4 py-3 font-medium">T+1h Reality</th>
+                    <th className="px-4 py-3 font-medium">T+4h Reality</th>
+                    <th className="px-4 py-3 text-right font-medium">Action</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-zinc-800/70 text-xs">
+                  {filteredEntries.map((entry) => {
+                    const visibleFlags = entry.riskFlags.slice(0, 2);
+                    const hiddenFlagCount = Math.max(
+                      0,
+                      entry.riskFlags.length - visibleFlags.length
+                    );
 
-                  return (
-                    <tr
-                      key={entry.id}
-                      className="transition-colors hover:bg-zinc-900/50"
-                    >
-                      {/* Token / Pool */}
-                      <td className="px-4 py-3.5 align-top">
-                        <div className="flex flex-col gap-1.5">
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="font-semibold text-white">
-                              {entry.symbol ?? "UNKNOWN"}
-                            </span>
-                            {entry.poolName ? (
-                              <span className="text-[11px] text-zinc-400">
-                                {entry.poolName}
+                    return (
+                      <tr
+                        key={entry.id}
+                        className="transition-colors hover:bg-zinc-900/50"
+                      >
+                        {/* Token / Pool */}
+                        <td className="px-4 py-3.5 align-top">
+                          <div className="flex flex-col gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-semibold text-white">
+                                {entry.symbol ?? "UNKNOWN"}
                               </span>
-                            ) : null}
-                            <ProgramBadge program={entry.tokenProgram} />
-                          </div>
-                          <div className="flex items-center gap-1.5">
-                            <span
-                              title={entry.tokenAddress}
-                              className="font-mono text-[11px] text-zinc-400"
-                            >
-                              {shortenAddress(entry.tokenAddress)}
-                            </span>
-                            <CopyButton
-                              value={entry.tokenAddress}
-                              label={entry.symbol ?? entry.tokenAddress}
-                            />
-                            <span
-                              title={formatUtcTimestamp(entry.createdAt)}
-                              className="font-mono text-[11px] text-zinc-500"
-                            >
-                              · {formatRelativeTime(entry.createdAt)}
-                            </span>
-                          </div>
-                        </div>
-                      </td>
-
-                      {/* T+0 Call */}
-                      <td className="px-4 py-3.5 align-top">
-                        <div className="flex flex-col gap-1.5">
-                          <div className="flex items-center gap-2">
-                            <VerdictBadge verdict={entry.verdict} size="xs" />
-                            <span className="font-mono text-xs font-semibold tabular-nums text-zinc-200">
-                              {entry.riskScore === null
-                                ? "—/100"
-                                : `${entry.riskScore}/100`}
-                            </span>
-                          </div>
-                          {visibleFlags.length > 0 ? (
-                            <div className="flex flex-wrap gap-1">
-                              {visibleFlags.map((flag) => (
-                                <span
-                                  key={flag.code}
-                                  title={flag.detail}
-                                  className="inline-flex whitespace-nowrap rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
-                                >
-                                  {flag.code}
-                                </span>
-                              ))}
-                              {hiddenFlagCount > 0 ? (
-                                <span className="inline-flex whitespace-nowrap rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
-                                  +{hiddenFlagCount}
+                              {entry.poolName ? (
+                                <span className="text-[11px] text-zinc-400">
+                                  {entry.poolName}
                                 </span>
                               ) : null}
+                              <ProgramBadge program={entry.tokenProgram} />
                             </div>
-                          ) : (
-                            <span className="font-mono text-[11px] text-zinc-500">
-                              No risk flags
-                            </span>
-                          )}
-                        </div>
-                      </td>
+                            <div className="flex items-center gap-1.5">
+                              <span
+                                title={entry.tokenAddress}
+                                className="font-mono text-[11px] text-zinc-400"
+                              >
+                                {shortenAddress(entry.tokenAddress)}
+                              </span>
+                              <CopyButton
+                                value={entry.tokenAddress}
+                                label={entry.symbol ?? entry.tokenAddress}
+                              />
+                              <span
+                                title={formatUtcTimestamp(entry.createdAt)}
+                                className="whitespace-nowrap font-mono text-[11px] text-zinc-500"
+                              >
+                                · {formatRelativeTime(entry.createdAt)}
+                              </span>
+                            </div>
+                          </div>
+                        </td>
 
-                      {/* T+0 Snapshot */}
-                      <td className="px-4 py-3.5 align-top font-mono text-[11px] tabular-nums">
-                        <div className="grid grid-cols-2 gap-x-4 gap-y-1">
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-zinc-500">Price</span>
-                            <span
-                              className={
-                                entry.initialPriceUsd === null
-                                  ? "text-zinc-500"
-                                  : "text-zinc-200"
-                              }
-                            >
-                              {formatUsd(entry.initialPriceUsd)}
-                            </span>
+                        {/* T+0 Call */}
+                        <td className="px-4 py-3.5 align-top">
+                          <div className="flex flex-col gap-1.5">
+                            <div className="flex items-center gap-2">
+                              <VerdictBadge verdict={entry.verdict} size="xs" />
+                              <span className="whitespace-nowrap font-mono text-xs font-semibold tabular-nums text-zinc-200">
+                                {entry.riskScore === null
+                                  ? "—/100"
+                                  : `${entry.riskScore}/100`}
+                              </span>
+                            </div>
+                            {visibleFlags.length > 0 ? (
+                              <div className="flex flex-wrap gap-1">
+                                {visibleFlags.map((flag) => (
+                                  <span
+                                    key={flag.code}
+                                    title={flag.detail}
+                                    className="inline-flex whitespace-nowrap rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
+                                  >
+                                    {flag.code}
+                                  </span>
+                                ))}
+                                {hiddenFlagCount > 0 ? (
+                                  <span className="inline-flex whitespace-nowrap rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
+                                    +{hiddenFlagCount}
+                                  </span>
+                                ) : null}
+                              </div>
+                            ) : (
+                              <span className="font-mono text-[11px] text-zinc-500">
+                                No risk flags
+                              </span>
+                            )}
                           </div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-zinc-500">Liq</span>
-                            <span
-                              className={
-                                entry.initialLiquidityUsd === null
-                                  ? "text-zinc-500"
-                                  : "text-zinc-200"
-                              }
-                            >
-                              {formatUsd(entry.initialLiquidityUsd)}
-                            </span>
-                          </div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-zinc-500">Liq/FDV</span>
-                            <span
-                              className={
-                                entry.liquidityToFdvPct === null
-                                  ? "text-zinc-500"
-                                  : "text-zinc-300"
-                              }
-                            >
-                              {formatPct(entry.liquidityToFdvPct)}
-                            </span>
-                          </div>
-                          <div className="flex items-center justify-between gap-2">
-                            <span className="text-zinc-500">Jup RT</span>
-                            <span
-                              className={
-                                entry.roundTripLossPct === null
-                                  ? "text-zinc-500"
-                                  : entry.roundTripLossPct > 5
-                                    ? "text-amber-300"
+                        </td>
+
+                        {/* T+0 Snapshot */}
+                        <td className="px-4 py-3.5 align-top font-mono text-[11px] tabular-nums">
+                          <div className="grid grid-cols-2 gap-x-4 gap-y-1">
+                            <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                              <span className="text-zinc-500">Price</span>
+                              <span
+                                className={
+                                  entry.initialPriceUsd === null
+                                    ? "text-zinc-500"
+                                    : "text-zinc-200"
+                                }
+                              >
+                                {formatUsd(entry.initialPriceUsd)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                              <span className="text-zinc-500">Liq</span>
+                              <span
+                                className={
+                                  entry.initialLiquidityUsd === null
+                                    ? "text-zinc-500"
+                                    : "text-zinc-200"
+                                }
+                              >
+                                {formatUsd(entry.initialLiquidityUsd)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                              <span className="text-zinc-500">Liq/FDV</span>
+                              <span
+                                className={
+                                  entry.liquidityToFdvPct === null
+                                    ? "text-zinc-500"
                                     : "text-zinc-300"
-                              }
-                            >
-                              {formatPct(entry.roundTripLossPct)}
-                            </span>
+                                }
+                              >
+                                {formatPct(entry.liquidityToFdvPct)}
+                              </span>
+                            </div>
+                            <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                              <span className="text-zinc-500">Jup RT</span>
+                              <span
+                                className={
+                                  entry.roundTripLossPct === null
+                                    ? "text-zinc-500"
+                                    : entry.roundTripLossPct > 5
+                                      ? "text-amber-300"
+                                      : "text-zinc-300"
+                                }
+                              >
+                                {formatPct(entry.roundTripLossPct)}
+                              </span>
+                            </div>
                           </div>
-                        </div>
-                      </td>
+                        </td>
 
-                      {/* T+1h Reality */}
-                      <td className="px-4 py-3.5 align-top">
+                        {/* T+1h Reality */}
+                        <td className="px-4 py-3.5 align-top">
+                          <CheckpointCell
+                            checkpoint={entry.check1h}
+                            createdAt={entry.createdAt}
+                            offsetMinutes={60}
+                          />
+                        </td>
+
+                        {/* T+4h Reality */}
+                        <td className="px-4 py-3.5 align-top">
+                          <CheckpointCell
+                            checkpoint={entry.check4h}
+                            createdAt={entry.createdAt}
+                            offsetMinutes={240}
+                          />
+                        </td>
+
+                        {/* Action */}
+                        <td className="px-4 py-3.5 text-right align-top">
+                          <Link
+                            href={`/inspect?address=${encodeURIComponent(entry.tokenAddress)}`}
+                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-emerald-500/50 hover:bg-zinc-800 hover:text-white"
+                          >
+                            <span>Inspect</span>
+                            <ArrowRight className="h-3 w-3" />
+                          </Link>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+
+            {/* Mobile Stacked Cards */}
+            <div className="divide-y divide-zinc-800/80 md:hidden">
+              {filteredEntries.map((entry) => {
+                const visibleFlags = entry.riskFlags.slice(0, 2);
+                const hiddenFlagCount = Math.max(
+                  0,
+                  entry.riskFlags.length - visibleFlags.length
+                );
+
+                return (
+                  <div key={entry.id} className="space-y-3 p-4">
+                    {/* Card Header */}
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-white">
+                            {entry.symbol ?? "UNKNOWN"}
+                          </span>
+                          <ProgramBadge program={entry.tokenProgram} />
+                          <span
+                            title={formatUtcTimestamp(entry.createdAt)}
+                            className="whitespace-nowrap font-mono text-[11px] text-zinc-500"
+                          >
+                            · {formatRelativeTime(entry.createdAt)}
+                          </span>
+                        </div>
+                        {entry.poolName ? (
+                          <div className="truncate text-[11px] text-zinc-400">
+                            {entry.poolName}
+                          </div>
+                        ) : null}
+                      </div>
+
+                      <div className="flex shrink-0 items-center gap-1.5">
+                        <VerdictBadge verdict={entry.verdict} size="xs" />
+                        <span className="whitespace-nowrap font-mono text-xs font-semibold tabular-nums text-zinc-200">
+                          {entry.riskScore === null
+                            ? "—/100"
+                            : `${entry.riskScore}/100`}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* Risk Flags */}
+                    {visibleFlags.length > 0 ? (
+                      <div className="flex flex-wrap gap-1">
+                        {visibleFlags.map((flag) => (
+                          <span
+                            key={flag.code}
+                            title={flag.detail}
+                            className="inline-flex whitespace-nowrap rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-400"
+                          >
+                            {flag.code}
+                          </span>
+                        ))}
+                        {hiddenFlagCount > 0 ? (
+                          <span className="inline-flex whitespace-nowrap rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 font-mono text-[10px] text-zinc-500">
+                            +{hiddenFlagCount}
+                          </span>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {/* 2x2 Metrics Grid */}
+                    <div className="grid grid-cols-2 gap-2 rounded-lg border border-zinc-800/80 bg-zinc-950/60 p-2.5 font-mono text-[11px] tabular-nums">
+                      <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                        <span className="text-zinc-500">Price</span>
+                        <span
+                          className={
+                            entry.initialPriceUsd === null
+                              ? "text-zinc-500"
+                              : "text-zinc-200"
+                          }
+                        >
+                          {formatUsd(entry.initialPriceUsd)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                        <span className="text-zinc-500">Liq</span>
+                        <span
+                          className={
+                            entry.initialLiquidityUsd === null
+                              ? "text-zinc-500"
+                              : "text-zinc-200"
+                          }
+                        >
+                          {formatUsd(entry.initialLiquidityUsd)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                        <span className="text-zinc-500">Liq/FDV</span>
+                        <span
+                          className={
+                            entry.liquidityToFdvPct === null
+                              ? "text-zinc-500"
+                              : "text-zinc-300"
+                          }
+                        >
+                          {formatPct(entry.liquidityToFdvPct)}
+                        </span>
+                      </div>
+                      <div className="flex items-center justify-between gap-2 whitespace-nowrap">
+                        <span className="text-zinc-500">Jup RT</span>
+                        <span
+                          className={
+                            entry.roundTripLossPct === null
+                              ? "text-zinc-500"
+                              : entry.roundTripLossPct > 5
+                                ? "text-amber-300"
+                                : "text-zinc-300"
+                          }
+                        >
+                          {formatPct(entry.roundTripLossPct)}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* 2-Column Reality Strip */}
+                    <div className="grid grid-cols-2 gap-2.5 rounded-lg border border-zinc-800/70 bg-zinc-950/40 p-2.5">
+                      <div className="space-y-1">
+                        <div className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                          T+1h Reality
+                        </div>
                         <CheckpointCell
                           checkpoint={entry.check1h}
                           createdAt={entry.createdAt}
                           offsetMinutes={60}
                         />
-                      </td>
-
-                      {/* T+4h Reality */}
-                      <td className="px-4 py-3.5 align-top">
+                      </div>
+                      <div className="space-y-1">
+                        <div className="font-mono text-[10px] uppercase tracking-wider text-zinc-500">
+                          T+4h Reality
+                        </div>
                         <CheckpointCell
                           checkpoint={entry.check4h}
                           createdAt={entry.createdAt}
                           offsetMinutes={240}
                         />
-                      </td>
+                      </div>
+                    </div>
 
-                      {/* Action */}
-                      <td className="px-4 py-3.5 text-right align-top">
-                        <Link
-                          href={`/inspect?address=${encodeURIComponent(entry.tokenAddress)}`}
-                          className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-emerald-500/50 hover:bg-zinc-800 hover:text-white"
+                    {/* Card Footer */}
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <div className="flex items-center gap-1.5">
+                        <span
+                          title={entry.tokenAddress}
+                          className="font-mono text-[11px] text-zinc-400"
                         >
-                          <span>Inspect</span>
-                          <ArrowRight className="h-3 w-3" />
-                        </Link>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
+                          {shortenAddress(entry.tokenAddress)}
+                        </span>
+                        <CopyButton
+                          value={entry.tokenAddress}
+                          label={entry.symbol ?? entry.tokenAddress}
+                        />
+                      </div>
+                      <Link
+                        href={`/inspect?address=${encodeURIComponent(entry.tokenAddress)}`}
+                        className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-zinc-700/80 bg-zinc-900 px-2.5 py-1.5 text-xs font-medium text-zinc-200 transition-colors hover:border-emerald-500/50 hover:bg-zinc-800 hover:text-white"
+                      >
+                        <span>Inspect</span>
+                        <ArrowRight className="h-3 w-3" />
+                      </Link>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </>
         )}
       </section>
 
       {/* 5. Autonomous Cron Audit Trail (Collapsible Panel) */}
-      <section className="overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-900/30">
+      <section
+        ref={cronTrailRef}
+        className="overflow-hidden rounded-xl border border-zinc-800/90 bg-zinc-900/30 scroll-mt-20"
+      >
         <button
           type="button"
           onClick={() => setCronDrawerOpen((prev) => !prev)}

@@ -13,7 +13,7 @@ export const COINGECKO_PRO_BASE_URL = "https://pro-api.coingecko.com/api/v3";
 export const SOLANA_NETWORK_ID = "solana";
 export const WRAPPED_SOL_ADDRESS =
   "So11111111111111111111111111111111111111112";
-export const DEFAULT_COINGECKO_TIMEOUT_MS = 2500;
+export const DEFAULT_COINGECKO_TIMEOUT_MS = 4000;
 
 export type CoinGeckoErrorCode =
   | "MISSING_API_KEY"

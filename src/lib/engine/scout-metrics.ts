@@ -32,6 +32,10 @@ export interface LedgerStats {
   audited4hCount: number;
   warnOrBlockAudited: number;
   warnOrBlockMaterializedRisk: number;
+  blockAudited: number;
+  blockMaterializedRisk: number;
+  warnAudited: number;
+  warnMaterializedRisk: number;
   passAudited: number;
   passHeldStable: number;
   pendingAuditsCount: number;
@@ -240,6 +244,10 @@ export function computeLedgerStats(entries: AuditLedgerEntry[]): LedgerStats {
   let audited4hCount = 0;
   let warnOrBlockAudited = 0;
   let warnOrBlockMaterializedRisk = 0;
+  let blockAudited = 0;
+  let blockMaterializedRisk = 0;
+  let warnAudited = 0;
+  let warnMaterializedRisk = 0;
   let passAudited = 0;
   let passHeldStable = 0;
   let pendingAuditsCount = 0;
@@ -271,9 +279,18 @@ export function computeLedgerStats(entries: AuditLedgerEntry[]): LedgerStats {
         : null;
 
     if (latestOutcome !== null) {
-      if (entry.verdict === "WARN" || entry.verdict === "BLOCK") {
+      if (entry.verdict === "BLOCK") {
+        blockAudited += 1;
         warnOrBlockAudited += 1;
         if (latestOutcome === "MATERIALIZED_RISK") {
+          blockMaterializedRisk += 1;
+          warnOrBlockMaterializedRisk += 1;
+        }
+      } else if (entry.verdict === "WARN") {
+        warnAudited += 1;
+        warnOrBlockAudited += 1;
+        if (latestOutcome === "MATERIALIZED_RISK") {
+          warnMaterializedRisk += 1;
           warnOrBlockMaterializedRisk += 1;
         }
       } else if (entry.verdict === "PASS") {
@@ -292,6 +309,10 @@ export function computeLedgerStats(entries: AuditLedgerEntry[]): LedgerStats {
     audited4hCount,
     warnOrBlockAudited,
     warnOrBlockMaterializedRisk,
+    blockAudited,
+    blockMaterializedRisk,
+    warnAudited,
+    warnMaterializedRisk,
     passAudited,
     passHeldStable,
     pendingAuditsCount,

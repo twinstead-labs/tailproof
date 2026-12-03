@@ -12,6 +12,7 @@ import {
   type RiskFlag,
   type Verdict,
   okEvidence,
+  parseFiniteNumber,
   unavailableEvidence,
 } from "@/lib/types/evidence";
 
@@ -199,18 +200,84 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
         : null;
 
   const effectiveLiquidityUsd = effectiveLiqField?.value ?? null;
-  const fdvUsd =
-    fdvField && fdvField.status === "OK" ? fdvField.value : null;
+
+  const primaryFdvField =
+    fdvField &&
+    fdvField.status === "OK" &&
+    fdvField.value !== null &&
+    fdvField.value > 0
+      ? fdvField
+      : null;
+
+  let derivedFdvField: EvidenceField<number> | null = null;
+  if (!primaryFdvField) {
+    const priceField = tokenPools?.evidence.priceUsd;
+    const supplyField = onchain?.evidence.supplyRaw;
+    const decimalsField = onchain?.evidence.decimals;
+
+    const priceUsd =
+      priceField?.status === "OK" &&
+      priceField.value !== null &&
+      Number.isFinite(priceField.value) &&
+      priceField.value > 0
+        ? priceField.value
+        : null;
+    const supplyNum =
+      supplyField?.status === "OK" && supplyField.value !== null
+        ? parseFiniteNumber(supplyField.value)
+        : null;
+    const decimals =
+      decimalsField?.status === "OK" &&
+      decimalsField.value !== null &&
+      Number.isInteger(decimalsField.value) &&
+      decimalsField.value >= 0 &&
+      decimalsField.value <= 18
+        ? decimalsField.value
+        : null;
+
+    if (
+      priceUsd !== null &&
+      supplyNum !== null &&
+      supplyNum > 0 &&
+      decimals !== null
+    ) {
+      const derivedFdv = (supplyNum / Math.pow(10, decimals)) * priceUsd;
+      if (Number.isFinite(derivedFdv) && derivedFdv > 0) {
+        derivedFdvField = okEvidence({
+          id: "tp.computed.derived_fdv_usd",
+          label: "On-Chain Derived FDV (USD)",
+          value: derivedFdv,
+          source: "TAILPROOF_COMPUTED",
+          endpoint: "RPC:getAccountInfo + COINGECKO_TOKEN_POOLS",
+          rawPath: "(rpc.mint.supply_raw / 10^rpc.mint.decimals) * cg.token.price_usd",
+          fetchedAt: evaluatedAt,
+        });
+        evidenceMap[derivedFdvField.id] = derivedFdvField;
+      }
+    }
+  }
+
+  const effectiveFdvField = primaryFdvField ?? derivedFdvField;
+  const fdvUsd = effectiveFdvField?.value ?? null;
+  const fdvEndpoint =
+    effectiveFdvField?.id === "tp.computed.derived_fdv_usd"
+      ? "RPC:getAccountInfo + COINGECKO_TOKEN_POOLS"
+      : (effectiveLiqField?.endpoint ??
+        fdvField?.endpoint ??
+        "TAILPROOF_RISK_ENGINE");
 
   const liquidityToFdvPct: EvidenceField<number> =
-    effectiveLiquidityUsd !== null && fdvUsd !== null && fdvUsd > 0
+    effectiveLiquidityUsd !== null &&
+    fdvUsd !== null &&
+    fdvUsd > 0 &&
+    effectiveFdvField !== null
       ? okEvidence({
           id: "tp.computed.liquidity_to_fdv_pct",
           label: "Liquidity to FDV Ratio (%)",
           value: (effectiveLiquidityUsd / fdvUsd) * 100,
           source: "TAILPROOF_COMPUTED",
-          endpoint: effectiveLiqField?.endpoint ?? "TAILPROOF_RISK_ENGINE",
-          rawPath: `(${effectiveLiqField?.id ?? "liquidity"} / cg.token.fdv_usd) * 100`,
+          endpoint: fdvEndpoint,
+          rawPath: `(${effectiveLiqField?.id ?? "liquidity"} / ${effectiveFdvField.id}) * 100`,
           fetchedAt: evaluatedAt,
         })
       : unavailableEvidence({
@@ -218,7 +285,7 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
           label: "Liquidity to FDV Ratio (%)",
           source: "TAILPROOF_COMPUTED",
           endpoint: fdvField?.endpoint ?? "TAILPROOF_RISK_ENGINE",
-          rawPath: "(effectiveLiquidityUsd / fdvUsd) * 100",
+          rawPath: "(effectiveLiquidityUsd / effectiveFdvUsd) * 100",
           fetchedAt: evaluatedAt,
           error:
             effectiveLiquidityUsd === null
@@ -347,22 +414,34 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
   }
 
   // --- Liquidity & Valuation ---
+  const gtScoreField = tokenInfo?.evidence.gtScore;
+  const gtScoreVal =
+    gtScoreField?.status === "OK" && gtScoreField.value !== null
+      ? gtScoreField.value
+      : null;
+  const isBlueChipFloatException =
+    effectiveLiquidityUsd !== null &&
+    effectiveLiquidityUsd >= 1_000_000 &&
+    gtScoreVal !== null &&
+    gtScoreVal >= 65;
+
   const liqToFdvVal =
     liquidityToFdvPct.status === "OK" ? liquidityToFdvPct.value : null;
 
-  if (liqToFdvVal !== null && effectiveLiqField && fdvField) {
+  if (liqToFdvVal !== null && effectiveLiqField && effectiveFdvField) {
     if (liqToFdvVal < 0.5) {
-      if (effectiveLiquidityUsd !== null && effectiveLiquidityUsd >= 1_000_000) {
+      if (isBlueChipFloatException && gtScoreField) {
         rawScore += 15;
         riskFlags.push({
           code: "LOW_DEX_FLOAT_VS_FDV",
           severity: "WARN",
           title: "Low DEX Liquidity vs FDV (Substantial Pool Depth)",
-          detail: `Liquidity-to-FDV ratio is ${liqToFdvVal.toFixed(2)}% (< 0.5%), but on-chain DEX liquidity is substantial ($${effectiveLiquidityUsd.toLocaleString("en-US", { maximumFractionDigits: 0 })} >= $1M); low DEX-to-FDV ratio may reflect CEX-dominated liquidity or locked supply.`,
+          detail: `Liquidity-to-FDV ratio is ${liqToFdvVal.toFixed(2)}% (< 0.5%), but on-chain DEX liquidity is substantial ($${effectiveLiquidityUsd.toLocaleString("en-US", { maximumFractionDigits: 0 })} >= $1M) and GT Score is ${gtScoreVal.toFixed(1)} (>= 65); low DEX-to-FDV ratio may reflect CEX-dominated liquidity or locked supply.`,
           evidenceIds: [
             liquidityToFdvPct.id,
             effectiveLiqField.id,
-            fdvField.id,
+            effectiveFdvField.id,
+            gtScoreField.id,
           ],
         });
       } else {
@@ -371,11 +450,11 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
           code: "CRITICAL_LIQ_TO_FDV",
           severity: "CRITICAL",
           title: "Critically Thin Liquidity vs FDV",
-          detail: `Liquidity-to-FDV ratio is ${liqToFdvVal.toFixed(2)}% (< 0.5% critical floor) with under $1M DEX liquidity. High slippage and exit-liquidity risk.`,
+          detail: `Liquidity-to-FDV ratio is ${liqToFdvVal.toFixed(2)}% (< 0.5% critical floor) without blue-chip DEX depth (>= $1M) and GT Score (>= 65) qualification. High slippage and exit-liquidity risk.`,
           evidenceIds: [
             liquidityToFdvPct.id,
             effectiveLiqField.id,
-            fdvField.id,
+            effectiveFdvField.id,
           ],
         });
       }
@@ -386,7 +465,11 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
         severity: "WARN",
         title: "Thin Liquidity vs FDV",
         detail: `Liquidity-to-FDV ratio is ${liqToFdvVal.toFixed(2)}% (< 2.0% threshold).`,
-        evidenceIds: [liquidityToFdvPct.id, effectiveLiqField.id, fdvField.id],
+        evidenceIds: [
+          liquidityToFdvPct.id,
+          effectiveLiqField.id,
+          effectiveFdvField.id,
+        ],
       });
     }
   }
@@ -531,7 +614,6 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
     }
   }
 
-  const gtScoreField = tokenInfo?.evidence.gtScore;
   if (
     gtScoreField &&
     gtScoreField.status === "OK" &&
@@ -578,8 +660,10 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
       executionGuard?.ok !== true &&
       executionGuard?.error?.code !== "WSOL_SELF_SWAP" &&
       executionGuard?.sellRouteBlocked.value !== true;
+    const liqFdvMissing = liquidityToFdvPct.status !== "OK";
+    const top10Missing = effectiveTop10Pct.status !== "OK";
 
-    if (onchainFailed || jupFailed) {
+    if (onchainFailed || jupFailed || liqFdvMissing || top10Missing) {
       const failedPillars: string[] = [];
       const partialEvidenceIds: string[] = [];
 
@@ -608,13 +692,37 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
         }
       }
 
+      if (liqFdvMissing) {
+        failedPillars.push("Liquidity/FDV ratio");
+        for (const id of [
+          liquidityToFdvPct.id,
+          "cg.token.fdv_usd",
+        ]) {
+          if (evidenceMap[id]) {
+            partialEvidenceIds.push(id);
+          }
+        }
+      }
+
+      if (top10Missing) {
+        failedPillars.push("Top-10 holder concentration");
+        if (evidenceMap[effectiveTop10Pct.id]) {
+          partialEvidenceIds.push(effectiveTop10Pct.id);
+        }
+      }
+
+      const formattedPillars =
+        failedPillars.length <= 2
+          ? failedPillars.join(" and ")
+          : `${failedPillars.slice(0, -1).join(", ")}, and ${failedPillars[failedPillars.length - 1]}`;
+
       rawScore += 20;
       riskFlags.push({
         code: "PARTIAL_VERIFICATION",
         severity: "WARN",
         title: "Partial Verification Coverage",
-        detail: `${failedPillars.join(" and ")} verification failed or was unavailable. TailProof caps the verdict at WARN (cannot issue PASS) without full security verification.`,
-        evidenceIds: partialEvidenceIds,
+        detail: `${formattedPillars} verification failed or was unavailable. TailProof caps the verdict at WARN (cannot issue PASS) without full security verification.`,
+        evidenceIds: Array.from(new Set(partialEvidenceIds)),
       });
     }
   }
@@ -635,10 +743,7 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
   } else if (
     sellBlocked ||
     (roundTripLossPct !== null && roundTripLossPct > 15) ||
-    (liqToFdvVal !== null &&
-      liqToFdvVal < 0.5 &&
-      effectiveLiquidityUsd !== null &&
-      effectiveLiquidityUsd < 1_000_000) ||
+    (liqToFdvVal !== null && liqToFdvVal < 0.5 && !isBlueChipFloatException) ||
     hasCriticalFlag ||
     (riskScore !== null && riskScore >= 65)
   ) {
@@ -663,8 +768,6 @@ export function evaluateTokenRisk(input: RiskEngineInput): TokenAuditPacket {
   const permanentDelegateActive =
     ext?.permanentDelegate.status === "OK" &&
     ext.permanentDelegate.value?.active === true;
-  const gtScoreVal =
-    gtScoreField?.status === "OK" ? gtScoreField.value : null;
 
   const issuerControlledContext =
     tokenProgram === "TOKEN_2022" &&
