@@ -3,12 +3,13 @@
 > **Track:** `AI Agents` · **Long Tail: A Solana Hackathon — CoinGecko API × Superteam**
 
 [![Live App](https://img.shields.io/badge/Live%20App-tailproof--nu.vercel.app-10b981?style=flat-square)](https://tailproof-nu.vercel.app)
+[![Demo Video](https://img.shields.io/badge/Demo%20Video-YouTube%20%C2%B7%201m%2045s-ef4444?style=flat-square)](https://youtu.be/lLCLSq1u5Cc)
 [![Unit Tests](https://img.shields.io/badge/Unit%20Tests-22%2F22%20Passing-22c55e?style=flat-square)](#local-setup-fresh-clone--testing)
 [![Autonomous Scout](https://img.shields.io/badge/Autonomous%20Scout-24%2F7%20QStash%2030m-3b82f6?style=flat-square)](#why-tailproof--architecture-overview)
 [![Powered by CoinGecko API](https://img.shields.io/badge/Powered%20by-CoinGecko%20API-8dc63f?style=flat-square)](https://www.coingecko.com/en/api)
 
 - **Live Production App:** https://tailproof-nu.vercel.app
-- **Demo Video:** [INSERT_DEMO_VIDEO_LINK]
+- **Demo Video:** [Watch 1m 45s Demo Video on YouTube](https://youtu.be/lLCLSq1u5Cc)
 - **Attribution:** Data powered by [CoinGecko API](https://www.coingecko.com/en/api).
 - **Disclaimer:** *Risk scores, flags, and PASS/WARN/BLOCK verdicts are computed by TailProof — not CoinGecko fields. TailProof is an analytical risk tool and does not constitute financial advice.*
 
@@ -16,16 +17,11 @@
 
 ## Visual Preview
 
-<!-- TODO: Add screenshots before submission
-![TailProof 24/7 Autonomous Scout & Self-Auditing Ledger](docs/screenshots/dashboard-v2.png)
-![Live Wild Honeypot Caught: Claude AI ($Claude AI) BLOCK 100/100](docs/screenshots/honeypot-claude-ai.png)
-![Evidence Provenance Drawer & Grounded Citation Verification](docs/screenshots/provenance-drawer.png)
--->
+![TailProof 24/7 Autonomous Self-Auditing Ledger](docs/screenshots/dashboard-v2.png)
+*Live 24/7 Autonomous Self-Auditing Ledger (`/`): 100-call Upstash Redis rolling track record (`QStash 30m`)*
 
-> **Screenshot slots prepared in [`docs/screenshots/`](docs/screenshots/.gitkeep):**
-> 1. `docs/screenshots/dashboard-v2.png` — Live 24/7 Autonomous Scout & Self-Auditing Ledger (`/`)
-> 2. `docs/screenshots/honeypot-claude-ai.png` — Live wild honeypot detection (`$Claude AI`, `BLOCK 100/100`, `10/10 Citations Verified`)
-> 3. `docs/screenshots/provenance-drawer.png` — Interactive Evidence Provenance Drawer (`rawPath`, endpoint, UTC timestamp)
+![TailProof Deterministic BLOCK Verdict & Interactive Evidence Provenance Inspector](docs/screenshots/provenance-drawer.png)
+*Deterministic `BLOCK` Verdict & Interactive Evidence Provenance Inspector (`rawPath`, endpoint, UTC timestamp)*
 
 ---
 
@@ -130,6 +126,12 @@ Because TailProof audits its own calls at `T+1h` and `T+4h`, our first 25 live p
 - **Gap 2 — Spoofed `$1M+` LP exception:** `GOTF` launched with `$1.42M` spoofed LP and drained `-99.92%` in 1 hour, bypassing v1's `$1M` blue-chip `Liq/FDV` downgrade.
   - **v2 Fix:** Tightened `LOW_DEX_FLOAT_VS_FDV` so it applies **only** when BOTH `effectiveLiquidityUsd >= $1,000,000` **AND** `cg.token_info.gt_score >= 65` (citing `cg.token_info.gt_score`). Otherwise `Liq/FDV < 0.5%` remains a hard `CRITICAL_LIQ_TO_FDV` (`BLOCK`).
 - **Queue Hygiene & Clone Dedup:** Tuned autonomous sweeps to `maxNewCalls = 2` and `maxAuditsPerRun = 10` (preventing `T+1h`/`T+4h` audit backlog), added 6-hour normalized symbol deduplication to block clone-launch spam, and performed a clean Upstash Redis reset for pure v2 telemetry.
+
+### Live v2 100-Call Telemetry Snapshot (Dec 5, 2026)
+- **Total Autonomous Calls:** `100` (`PASS 17`, `WARN 48`, `BLOCK 35`)
+- **Verified PASS Survival (≤4h):** **`14/16 (88%)`**
+- **Flagged Risk Materialized (≤4h):** **`36/80 (45%)`** (`~3.6×` risk separation vs `PASS` failure rate)
+- *Live rolling figures update automatically every 30 minutes at [https://tailproof-nu.vercel.app](https://tailproof-nu.vercel.app).*
 
 ---
 
